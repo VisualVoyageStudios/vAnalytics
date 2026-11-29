@@ -4,12 +4,26 @@ import hmac
 import hashlib
 
 PAYSTACK_BASE = "https://api.paystack.co"
-LIFETIME_PRICE_ZAR = 1800.00  # set once you confirm the ZAR lifetime price — see note below
-MONTHLY_PRICE_ZAR  = 360.00  # set once you confirm the ZAR monthly price
+
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://visualvoyagestudios.github.io/vAnalytics").rstrip("/")
+CALLBACK_URL = f"{FRONTEND_URL}/dashboard/settings.html?payment=success"
+
+# These MUST match the amounts shown on your site and the amount of the monthly
+# Plan you created in the Paystack dashboard. Override with env vars if needed.
+LIFETIME_PRICE_ZAR = float(os.getenv("LIFETIME_PRICE_ZAR", "1800.00"))
+MONTHLY_PRICE_ZAR  = float(os.getenv("MONTHLY_PRICE_ZAR",  "360.00"))
 
 
 def _secret_key() -> str:
-    return os.getenv("PAYSTACK_SECRET_KEY")
+    return (os.getenv("PAYSTACK_SECRET_KEY") or "").strip()
+
+
+def monthly_plan_code() -> str:
+    return (os.getenv("PAYSTACK_MONTHLY_PLAN_CODE") or "").strip()
+
+
+def _headers() -> dict:
+    return {"Authorization": f"Bearer {_secret_key()}", "Content-Type": "application/json"}
 
 
 async def initialize_lifetime_payment(user_id: str, email: str) -> dict:
@@ -17,13 +31,13 @@ async def initialize_lifetime_payment(user_id: str, email: str) -> dict:
     async with httpx.AsyncClient() as client:
         res = await client.post(
             f"{PAYSTACK_BASE}/transaction/initialize",
-            headers={"Authorization": f"Bearer {_secret_key()}", "Content-Type": "application/json"},
+            headers=_headers(),
             json={
                 "email": email,
-                "amount": int(LIFETIME_PRICE_ZAR * 100),  # Paystack ZAR amounts are in cents
+                "amount": int(round(LIFETIME_PRICE_ZAR * 100)),  # Paystack ZAR amounts are in cents
                 "currency": "ZAR",
                 "metadata": {"user_id": user_id, "plan": "lifetime"},
-                "callback_url": "https://visualvoyagestudios.github.io/vAnalytics/dashboard/settings.html?payment=success"
+                "callback_url": CALLBACK_URL
             },
             timeout=15.0
         )
@@ -33,19 +47,21 @@ async def initialize_lifetime_payment(user_id: str, email: str) -> dict:
 
 async def initialize_subscription(user_id: str, email: str) -> dict:
     """Starts a Paystack transaction tied to the monthly Plan code."""
-    plan_code = os.getenv("PAYSTACK_MONTHLY_PLAN_CODE")
+    plan_code = monthly_plan_code()
+    if not plan_code:
+        raise RuntimeError("PAYSTACK_MONTHLY_PLAN_CODE is not configured")
 
     async with httpx.AsyncClient() as client:
         res = await client.post(
             f"{PAYSTACK_BASE}/transaction/initialize",
-            headers={"Authorization": f"Bearer {_secret_key()}", "Content-Type": "application/json"},
+            headers=_headers(),
             json={
                 "email": email,
-                "amount": int(MONTHLY_PRICE_ZAR * 100),
+                "amount": int(round(MONTHLY_PRICE_ZAR * 100)),
                 "currency": "ZAR",
                 "plan": plan_code,
                 "metadata": {"user_id": user_id, "plan": "monthly"},
-                "callback_url": "https://visualvoyagestudios.github.io/vAnalytics/dashboard/settings.html?payment=success"
+                "callback_url": CALLBACK_URL
             },
             timeout=15.0
         )
@@ -66,25 +82,27 @@ async def verify_transaction(reference: str) -> dict:
 
 async def disable_subscription(subscription_code: str, email_token: str):
     async with httpx.AsyncClient() as client:
-        await client.post(
+        res = await client.post(
             f"{PAYSTACK_BASE}/subscription/disable",
-            headers={"Authorization": f"Bearer {_secret_key()}", "Content-Type": "application/json"},
+            headers=_headers(),
             json={"code": subscription_code, "token": email_token},
             timeout=15.0
         )
+    res.raise_for_status()
 
 
 async def refund_transaction(transaction_reference: str, amount_zar: float):
     async with httpx.AsyncClient() as client:
-        await client.post(
+        res = await client.post(
             f"{PAYSTACK_BASE}/refund",
-            headers={"Authorization": f"Bearer {_secret_key()}", "Content-Type": "application/json"},
+            headers=_headers(),
             json={
                 "transaction": transaction_reference,
-                "amount": int(amount_zar * 100)
+                "amount": int(round(amount_zar * 100))
             },
             timeout=15.0
         )
+    res.raise_for_status()
 
 
 def verify_paystack_signature(body_bytes: bytes, signature_header: str) -> bool:
