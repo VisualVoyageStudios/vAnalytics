@@ -4,14 +4,14 @@ from urllib.parse import urlencode
 
 GOOGLE_CLIENT_ID     = os.getenv("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
-GOOGLE_REDIRECT_URI  = "https://vanalytics.onrender.com/auth/google/callback"
+GOOGLE_REDIRECT_URI  = os.getenv("GOOGLE_REDIRECT_URI", "https://vanalytics.onrender.com/auth/google/callback")
 
 GOOGLE_AUTH_URL     = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL    = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 
 
-def build_google_auth_url() -> str:
+def build_google_auth_url(state: str) -> str:
     params = {
         "client_id":     GOOGLE_CLIENT_ID,
         "redirect_uri":  GOOGLE_REDIRECT_URI,
@@ -19,12 +19,13 @@ def build_google_auth_url() -> str:
         "scope":         "openid email profile",
         "access_type":   "online",
         "prompt":        "select_account",
+        "state":         state,
     }
     return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
 
 
 async def exchange_google_code(code: str) -> dict:
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         token_res = await client.post(GOOGLE_TOKEN_URL, data={
             "code":          code,
             "client_id":     GOOGLE_CLIENT_ID,
