@@ -1,23 +1,26 @@
 import os
 import httpx
+from urllib.parse import urlencode
 
 CTRADER_CLIENT_ID     = os.getenv("CTRADER_CLIENT_ID")
 CTRADER_CLIENT_SECRET = os.getenv("CTRADER_CLIENT_SECRET")
-CTRADER_REDIRECT_URI  = "https://vanalytics.onrender-1.com/ctrader/callback"
+# Must exactly match the redirect URI registered in your Spotware app
+CTRADER_REDIRECT_URI  = os.getenv("CTRADER_REDIRECT_URI", "https://vanalytics.onrender.com/ctrader/callback")
 
 
 def build_ctrader_auth_url(state: str) -> str:
-    return (
-        "https://connect.spotware.com/apps/auth"
-        f"?client_id={CTRADER_CLIENT_ID}"
-        f"&redirect_uri={CTRADER_REDIRECT_URI}"
-        "&scope=accounts"
-        f"&state={state}"
-    )
+    """`state` must be a signed token from create_state_token("ctrader", ...) — never a raw user id."""
+    params = {
+        "client_id":    CTRADER_CLIENT_ID,
+        "redirect_uri": CTRADER_REDIRECT_URI,
+        "scope":        "accounts",
+        "state":        state,
+    }
+    return f"https://connect.spotware.com/apps/auth?{urlencode(params)}"
 
 
 async def exchange_ctrader_code(code: str) -> dict:
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         res = await client.post(
             "https://connect.spotware.com/apps/token",
             data={
@@ -33,5 +36,4 @@ async def exchange_ctrader_code(code: str) -> dict:
 # NOTE: This handles the OAuth handshake only. Actual trade-history fetching
 # on cTrader's Open API is a protobuf/TCP protocol, not REST — that piece
 # needs the `ctrader-open-api` client once you've registered a Spotware app
-# and confirmed your broker exposes Open API access. Flagging so this isn't
-# mistaken for a complete sync.
+# and confirmed your broker exposes Open API access.
