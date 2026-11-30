@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <title>Signing you in… | Voyager Analytics</title>
+<meta name="referrer" content="no-referrer">
 <link rel="stylesheet" href="css/global.css">
 <link rel="stylesheet" href="css/auth.css">
 </head>
@@ -15,17 +16,29 @@
 </div>
 <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
 <script>
-    const params = new URLSearchParams(window.location.search);
-    const token  = params.get("token");
+(function () {
+    // The backend now sends the token in the URL *fragment* (#token=…), which is
+    // never sent to any server or written to server logs.
+    const token = new URLSearchParams(window.location.hash.slice(1)).get("token");
 
-    if(token){
-        localStorage.setItem("token", token);
-        const redirectTo = localStorage.getItem("voyager_post_oauth_redirect");
-        localStorage.removeItem("voyager_post_oauth_redirect");
-        window.location.href = redirectTo || "dashboard/dashboard.html";
-    } else {
-        window.location.href = "auth.html?error=google_failed";
+    // Remove the token from the address bar / browser history straight away
+    history.replaceState(null, "", window.location.pathname);
+
+    if (!token) {
+        window.location.replace("auth.html?error=google_failed");
+        return;
     }
+
+    localStorage.setItem("token", token);
+
+    // Only honour a saved redirect if it's a plain relative page on this site
+    let redirectTo = localStorage.getItem("voyager_post_oauth_redirect");
+    localStorage.removeItem("voyager_post_oauth_redirect");
+    if (!redirectTo || !/^[\w\-./?=&]+$/.test(redirectTo) || redirectTo.startsWith("/") || redirectTo.includes("..")) {
+        redirectTo = "dashboard/dashboard.html";
+    }
+    window.location.replace(redirectTo);
+})();
 </script>
 </body>
 </html>
