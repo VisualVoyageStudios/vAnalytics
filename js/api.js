@@ -1,7 +1,40 @@
 // switch from local to live host
 const API_URL = "https://vanalytics.onrender.com";
 
-// ── Client-side response cache 
+// ── Global session-expiry handling ───────────────────────────────────
+// Any request to our API that comes back 401 (expired / revoked token, or a
+// deleted account) clears the saved session and sends the user to sign in,
+// instead of leaving them on a half-broken page.
+let _sessionRedirecting = false;
+
+function handleSessionExpired(){
+    localStorage.removeItem("token");
+    localStorage.removeItem("voyager_active_account");
+
+    const path = window.location.pathname;
+    if(/\/auth\.html$/.test(path)) return;        // already on the sign-in page
+    if(_sessionRedirecting) return;
+    _sessionRedirecting = true;
+
+    const prefix = path.includes("/dashboard/") ? "../" : "";
+    window.location.href = `${prefix}auth.html?expired=1`;
+}
+
+const _nativeFetch = window.fetch.bind(window);
+window.fetch = async function(input, init){
+    const res = await _nativeFetch(input, init);
+    try {
+        const url        = typeof input === "string" ? input : ((input && input.url) || "");
+        const isOurApi   = url.startsWith(API_URL);
+        const isAuthCall = /\/(login|register)(\?|$)/.test(url);
+        if(res.status === 401 && isOurApi && !isAuthCall && localStorage.getItem("token")){
+            handleSessionExpired();
+        }
+    } catch(e) { /* never let this wrapper break a request */ }
+    return res;
+};
+
+// ── Client-side response cache
 // Prevents redundant API calls when navigating between pages.
 // TTL: 60 seconds for most endpoints, invalidated on sync.
 
@@ -74,46 +107,45 @@ function activeAccountParam(){
 
 
 // API functions
+
+// Shared helper for /login and /register. Always resolves to an object that
+// includes `_status` (the HTTP status, or 0 if the server couldn't be reached)
+// and a human-readable `detail` on failure — so callers can handle
+// 429 (rate limit), 400 (duplicate email), 422 (weak password) and outages.
+async function _postAuth(path, userData){
+    let res;
+    try {
+        res = await fetch(`${API_URL}${path}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(userData)
+        });
+    } catch(e) {
+        return { _status: 0, detail: "Can't reach the server — check your connection and try again." };
+    }
+
+    let data = {};
+    try { data = await res.json(); } catch(e) { /* non-JSON body (e.g. a gateway error page) */ }
+
+    if(typeof data !== "object" || data === null) data = {};
+    if(res.status === 429 && !data.detail) data.detail = "Too many attempts. Please wait a minute and try again.";
+    if(res.status >= 500 && !data.detail)  data.detail = "The server is waking up — please try again in a few seconds.";
+
+    return { ...data, _status: res.status };
+}
+
 // Register a new user
 async function registerUser(userData) {
-
-    const response = await fetch(
-        `${API_URL}/register`,
-        {
-            method: "POST",
-
-            headers: {
-                "Content-Type": "application/json"
-            },
-
-            body: JSON.stringify(userData)
-        }
-    );
-
-    return response.json();
+    return _postAuth("/register", userData);
 }
- 
+
 // Log in an existing user
 async function loginUser(userData) {
-
-    const response = await fetch(
-        `${API_URL}/login`,
-        {
-            method: "POST",
-
-            headers: {
-                "Content-Type": "application/json"
-            },
-
-            body: JSON.stringify(userData)
-        }
-    );
-
-    return response.json();
+    return _postAuth("/login", userData);
 }
 
 
-// ── Premium check 
+// ── Premium check
 
 async function checkPremium(){
     try {
@@ -156,7 +188,7 @@ async function requirePremium(containerEl, tier = "Starter"){
                     <strong style="color: #00d4ff;">${tier}</strong>
                     plan and above. Upgrade to unlock it.
                 </p>
-                <a href="../index.html#pricing" class="btn-primary" style="
+                <a href="../pricing.html" class="btn-primary" style="
                     padding: 12px 28px;
                     border-radius: 10px;
                     text-decoration: none;
@@ -189,6 +221,7 @@ async function createAccount(accountData, token) {
         }
     );
 
+    _cacheInvalidate(); // accounts changed — otherwise the new one wouldn't show for up to 60s
     return response.json();
 }
 
@@ -222,6 +255,7 @@ async function deleteAccount(accountId, token){
         }
     );
 
+    _cacheInvalidate(); // the account (and its trades) are gone
     return response.json();
 }
 
@@ -249,6 +283,7 @@ async function createTrade(tradeData, token){
         }
     );
 
+    _cacheInvalidate();
     return response.json();
 }
 
@@ -433,7 +468,7 @@ async function getMonthlyPerformance(token){
     return data;
 }
 
-// ── Toast notification system 
+// ── Toast notification system
 function _ensureToastContainer(){
     let container = document.getElementById("toast-container");
     if(!container){
@@ -492,7 +527,7 @@ function showEmptyState(container, { icon, title, message, actionLabel, actionHr
     `;
 }
 
-// ── Reusable error state 
+// ── Reusable error state
 function showErrorState(container, message = "Something went wrong. Please refresh."){
     container.innerHTML = `
         <div class="error-state-card">
@@ -507,7 +542,7 @@ function showErrorState(container, message = "Something went wrong. Please refre
     `;
 }
 
-// ── Backend wake-up indicator 
+// ── Backend wake-up indicator
 // Render free tier spins down after inactivity. This pings the root
 // endpoint and shows a non-blocking banner if it takes more than 2s.
 
