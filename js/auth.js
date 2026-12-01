@@ -1,18 +1,37 @@
-// Already signed in? Skip the form entirely and honor any pending redirect.
-(function(){
+// ─── Shared helpers (top level so every part of this file can use them) ───
+function setLoading(btn, loading) {
+    btn.classList.toggle('btn-loading', loading);
+    btn.disabled = loading;
+}
+
+// Already signed in? Skip the form — but only if the saved token is still valid.
+// (Previously any token, even an expired one, caused an instant redirect to the
+// dashboard, which then failed and left the user stuck.)
+(async function () {
     const existingToken = localStorage.getItem('token');
-    if(existingToken){
-        const params = new URLSearchParams(window.location.search);
-        const redirectTo = params.get('redirect');
-        const plan = params.get('plan');
-        window.location.href = redirectTo === 'pricing'
-            ? (plan ? `pricing.html?autoplan=${plan}` : 'pricing.html')
-            : 'dashboard/dashboard.html';
+    if (!existingToken) return;
+
+    try {
+        const res = await fetch(`${API_URL}/auth/me`, {
+            headers: { Authorization: `Bearer ${existingToken}` }
+        });
+        if (res.ok) {
+            const params = new URLSearchParams(window.location.search);
+            const redirectTo = params.get('redirect');
+            const plan = params.get('plan');
+            window.location.href = redirectTo === 'pricing'
+                ? (plan ? `pricing.html?autoplan=${encodeURIComponent(plan)}` : 'pricing.html')
+                : 'dashboard/dashboard.html';
+        } else if (res.status === 401 || res.status === 403) {
+            localStorage.removeItem('token');   // expired / revoked — show the form
+        }
+    } catch (e) {
+        // Backend unreachable (or still waking up) — stay on the form
     }
 })();
 
 // rate limit---
-function startCooldown(btn, seconds){
+function startCooldown(btn, seconds) {
     setLoading(btn, false);
     btn.disabled = true;
     const textEl = btn.querySelector('.btn-text');
@@ -21,7 +40,7 @@ function startCooldown(btn, seconds){
     textEl.textContent = `Try again in ${remaining}s`;
     const interval = setInterval(() => {
         remaining--;
-        if(remaining <= 0){
+        if (remaining <= 0) {
             clearInterval(interval);
             btn.disabled = false;
             textEl.textContent = originalText;
@@ -32,10 +51,10 @@ function startCooldown(btn, seconds){
 }
 
 // --- caps warning---
-function setupCapsLockWarning(inputId, warningId){
+function setupCapsLockWarning(inputId, warningId) {
     const input = document.getElementById(inputId);
     const warning = document.getElementById(warningId);
-    if(!input || !warning) return;
+    if (!input || !warning) return;
     const handler = (e) => {
         warning.classList.toggle('visible', !!(e.getModifierState && e.getModifierState('CapsLock')));
     };
@@ -50,15 +69,15 @@ setupCapsLockWarning('registerPassword', 'capsLockWarningRegister');
 document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
     btn?.addEventListener('click', () => {
         const params = new URLSearchParams(window.location.search);
-        if(params.get('redirect') === 'pricing'){
+        if (params.get('redirect') === 'pricing') {
             const plan = params.get('plan');
-            localStorage.setItem('voyager_post_oauth_redirect', plan ? `pricing.html?autoplan=${plan}` : 'pricing.html');
+            localStorage.setItem('voyager_post_oauth_redirect', plan ? `pricing.html?autoplan=${encodeURIComponent(plan)}` : 'pricing.html');
         }
         window.location.href = `${API_URL}/auth/google/login`;
     });
 });
 
-(function() {
+(function () {
     'use strict';
 
     // ─── DOM Helpers ───
@@ -72,26 +91,38 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
         info:    { icon: 'fa-circle-info', title: 'Info' },
     };
 
-    window.showToast = function(type, title, message, duration = 4000) {
+    // Built with textContent (not innerHTML) so server messages can never inject markup
+    window.showToast = function (type, title, message, duration = 4000) {
         const container = document.getElementById('toastContainer');
         if (!container) return;
 
         const config = TOAST_TYPES[type] || TOAST_TYPES.info;
         const toast = document.createElement('div');
         toast.className = `toast ${type}`;
-        toast.innerHTML = `
-            <span class="toast-icon"><i class="fas ${config.icon}"></i></span>
-            <div class="toast-content">
-                <div class="toast-title">${title || config.title}</div>
-                <div class="toast-message">${message || ''}</div>
-            </div>
-            <button class="toast-close" aria-label="Close notification">
-                <i class="fas fa-xmark"></i>
-            </button>
-        `;
+
+        const icon = document.createElement('span');
+        icon.className = 'toast-icon';
+        icon.innerHTML = `<i class="fas ${config.icon}"></i>`;
+
+        const content = document.createElement('div');
+        content.className = 'toast-content';
+        const titleEl = document.createElement('div');
+        titleEl.className = 'toast-title';
+        titleEl.textContent = title || config.title;
+        const msgEl = document.createElement('div');
+        msgEl.className = 'toast-message';
+        msgEl.textContent = message || '';
+        content.append(titleEl, msgEl);
+
+        const close = document.createElement('button');
+        close.className = 'toast-close';
+        close.setAttribute('aria-label', 'Close notification');
+        close.innerHTML = '<i class="fas fa-xmark"></i>';
+
+        toast.append(icon, content, close);
         container.appendChild(toast);
 
-        toast.querySelector('.toast-close').addEventListener('click', () => removeToast(toast));
+        close.addEventListener('click', () => removeToast(toast));
         if (duration > 0) setTimeout(() => removeToast(toast), duration);
         return toast;
     };
@@ -101,7 +132,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
         setTimeout(() => toast.remove(), 300);
     }
 
-    
+
     // ─── Validation ───
     const Validators = {
         email(value) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value); },
@@ -134,14 +165,9 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
         return el ? el.value.trim() : '';
     }
 
-    function setLoading(btn, loading) {
-        btn.classList.toggle('btn-loading', loading);
-        btn.disabled = loading;
-    }
-
     // ─── Password show/hide toggle ───
     document.querySelectorAll('.toggle-password').forEach(btn => {
-        btn.addEventListener('click', function() {
+        btn.addEventListener('click', function () {
             const input = this.closest('.input-wrapper').querySelector('input');
             const icon  = this.querySelector('i');
             if (input.type === 'password') {
@@ -168,7 +194,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
         return Math.min(score, 4);
     }
 
-    pwInput?.addEventListener('input', function() {
+    pwInput?.addEventListener('input', function () {
         const score  = calculateStrength(this.value);
         const labels = ['—', 'Weak', 'Fair', 'Good', 'Strong'];
         const colors = ['', 'weak', 'fair', 'good', 'strong'];
@@ -202,7 +228,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
     };
 
     tabs.forEach(tab => {
-        tab.addEventListener('click', function() {
+        tab.addEventListener('click', function () {
             tabs.forEach(t => t.classList.remove('active'));
             this.classList.add('active');
             const target = this.dataset.tab;
@@ -224,7 +250,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
     // ─── Forgot Password ───
     // No backend email-reset flow exists yet — point users to manual support
     // instead of faking a flow. Replace the email below with your real support address.
-    document.getElementById('forgotPasswordLink')?.addEventListener('click', function(e) {
+    document.getElementById('forgotPasswordLink')?.addEventListener('click', function (e) {
         e.preventDefault();
         showToast('info', 'Need a password reset?', 'Email visualvoyagerbsn@gmail.com from your account email and we\'ll help you reset it.');
     });
@@ -243,7 +269,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
     }
     checkWelcomeBack();
 
-    document.getElementById('notYou')?.addEventListener('click', function() {
+    document.getElementById('notYou')?.addEventListener('click', function () {
         localStorage.removeItem('voyager_remember_email');
         document.getElementById('welcomeBack').classList.remove('visible');
         document.getElementById('email').value = '';
@@ -255,17 +281,17 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
     const emailError    = document.getElementById('emailError');
     const passwordError = document.getElementById('passwordError');
 
-    emailInput?.addEventListener('input', function() {
+    emailInput?.addEventListener('input', function () {
         if (this.value.length === 0) return clearFieldState(this, emailError);
         Validators.email(this.value) ? setFieldValid(this, emailError) : setFieldError(this, emailError);
     });
 
     // ─── Login submit — REAL backend call only ───
     const loginForm = document.getElementById('loginForm');
-    loginForm?.addEventListener('submit', async function(e) {
+    loginForm?.addEventListener('submit', async function (e) {
         e.preventDefault();
 
-        const email    = getVal('email');
+        const email    = getVal('email').toLowerCase();
         const password = getVal('password');
         const remember = document.getElementById('rememberMe')?.checked;
 
@@ -276,6 +302,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
 
         const btn = document.getElementById('loginBtn');
         setLoading(btn, true);
+        let cooling = false;
 
         try {
             const result = await loginUser({ email, password });
@@ -283,6 +310,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
             if (result._status === 429) {
                 showToast('warning', 'Too many attempts', 'Please wait a minute before trying again.');
                 startCooldown(btn, 60);
+                cooling = true;           // keep the button disabled during the countdown
                 return;
             }
 
@@ -302,7 +330,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
             console.error(err);
             showToast('error', 'Something went wrong', 'Please check your connection and try again.');
         } finally {
-            setLoading(btn, false);
+            if (!cooling) setLoading(btn, false);
         }
     });
 
@@ -314,12 +342,12 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
     const regPasswordError= document.getElementById('registerPasswordError');
     const confirmError    = document.getElementById('confirmPasswordError');
 
-    regEmailInput?.addEventListener('input', function() {
+    regEmailInput?.addEventListener('input', function () {
         if (this.value.length === 0) return clearFieldState(this, regEmailError);
         Validators.email(this.value) ? setFieldValid(this, regEmailError) : setFieldError(this, regEmailError, 'Please enter a valid email address');
     });
 
-    regPasswordInput?.addEventListener('input', function() {
+    regPasswordInput?.addEventListener('input', function () {
         if (this.value.length === 0) {
             clearFieldState(this, regPasswordError);
         } else {
@@ -327,17 +355,17 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
         }
     });
 
-    confirmInput?.addEventListener('input', function() {
+    confirmInput?.addEventListener('input', function () {
         if (this.value.length === 0) return clearFieldState(this, confirmError);
         Validators.match(this.value, regPasswordInput.value) ? setFieldValid(this, confirmError) : setFieldError(this, confirmError, 'Passwords do not match');
     });
 
     // ─── Register submit — REAL backend call only ───
     const registerForm = document.getElementById('registerForm');
-    registerForm?.addEventListener('submit', async function(e) {
+    registerForm?.addEventListener('submit', async function (e) {
         e.preventDefault();
 
-        const email    = getVal('registerEmail');
+        const email    = getVal('registerEmail').toLowerCase();
         const password = getVal('registerPassword');
         const confirm  = getVal('confirmPassword');
         const terms    = document.getElementById('termsCheck');
@@ -351,6 +379,7 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
 
         const btn = document.getElementById('registerBtn');
         setLoading(btn, true);
+        let cooling = false;
 
         try {
             const result = await registerUser({ email, password });
@@ -358,11 +387,15 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
             if (result._status === 429) {
                 showToast('warning', 'Too many attempts', 'Please wait a minute before trying again.');
                 startCooldown(btn, 60);
+                cooling = true;
                 return;
             }
 
-            if (result._status === 400) {
-                showToast('error', 'Registration failed', result.detail || 'Email already exists.');
+            // Any other failure (duplicate email, weak password, server down) — show it
+            // and stop. Previously only 400 was handled and everything else fell through
+            // to "Account created!".
+            if (result._status < 200 || result._status >= 300) {
+                showToast('error', 'Registration failed', result.detail || 'Could not create your account.');
                 return;
             }
 
@@ -379,9 +412,23 @@ document.querySelectorAll('#googleSignInBtn, #googleSignUpBtn').forEach(btn => {
             console.error(err);
             showToast('error', 'Something went wrong', 'Please check your connection and try again.');
         } finally {
-            setLoading(btn, false);
+            if (!cooling) setLoading(btn, false);
         }
     });
+
+    // ─── Messages passed in the URL (expired session, failed Google sign-in) ───
+    const qp = new URLSearchParams(window.location.search);
+    if (qp.get('expired')) {
+        showToast('warning', 'Session expired', 'Please sign in again.');
+    }
+    if (qp.get('error') === 'google_failed') {
+        showToast('error', 'Google sign-in failed', 'Please try again, or use your email and password.');
+    }
+    if (qp.has('expired') || qp.has('error')) {
+        qp.delete('expired'); qp.delete('error');
+        const rest = qp.toString();
+        history.replaceState(null, '', window.location.pathname + (rest ? '?' + rest : ''));
+    }
 
     console.log('Voyager Auth ready.');
 })();
