@@ -113,7 +113,7 @@ async function loadPricing(){
     let pricing = { lifetime_zar: null, monthly_zar: null };
 
     try {
-        const res = await fetch("https://vanalytics-1.onrender.com/public/pricing");
+        const res = await fetch("https://vanalytics.onrender.com/public/pricing");
         pricing = await res.json();
     } catch(e) { console.error(e); }
 
@@ -208,10 +208,8 @@ async function startCheckout(type){
         ? "/payments/paystack/initialize-lifetime"
         : "/payments/paystack/initialize-subscription";
 
-    
-
     try {
-        const res  = await fetch(`https://vanalytics-1.onrender.com${endpoint}`, {
+        const res  = await fetch(`https://vanalytics.onrender.com${endpoint}`, {
             method: "POST",
             headers: { "Authorization": `Bearer ${token}` }
         });
