@@ -1,4 +1,24 @@
+function voyagerLogout() {
+    localStorage.removeItem("token");
+    localStorage.removeItem("voyager_active_account");
+    window.location.href = "../auth.html";
+}
+
+// Highlight the page you're actually on (every page used to hard-code "Dashboard" as active)
+function setActiveNav() {
+    const file = window.location.pathname.split("/").pop() || "index.html";
+    document.querySelectorAll(".nav-rail-icon[href], .drawer-nav a[href]").forEach(a => {
+        a.classList.toggle("active", a.getAttribute("href") === file);
+    });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+
+    setActiveNav();
+
+    // log out — bound first so it works even on a page without the drawer
+    document.getElementById("logoutBtn")?.addEventListener("click", voyagerLogout);
+    document.getElementById("logoutBtnRail")?.addEventListener("click", voyagerLogout);
 
     const drawer  = document.getElementById("navDrawer");
     const overlay = document.getElementById("drawerOverlay");
@@ -50,17 +70,4 @@ document.addEventListener("DOMContentLoaded", () => {
             if (railAvatarEl && email) railAvatarEl.textContent = email[0].toUpperCase();
         } catch (e) {}
     }
-
-    // log out logic
-    document.getElementById("logoutBtn")?.addEventListener("click", () => {
-        localStorage.removeItem("token");
-        window.location.href = "../auth.html";
-    });
-
-    document.getElementById("logoutBtnRail")?.addEventListener("click", () => {
-        localStorage.removeItem("token");
-        window.location.href = "../auth.html";
-    });
-
-    
 });
