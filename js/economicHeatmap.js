@@ -284,7 +284,7 @@ async function generateAIInsight() {
     const scoresSummary = Object.entries(countryScores)
         .map(([k, v]) => `${k}:${v > 0 ? "+" : ""}${v}`)
         .join(", ");
-
+ 
     const prompt = `You are a senior FX macro analyst. Based on REAL economic calendar data below, write a concise 3-sentence market insight (80-120 words):
 1. What recent real data releases tell us about currency strength
 2. Key upcoming high-impact events traders should watch this week
