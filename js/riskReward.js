@@ -83,7 +83,7 @@ async function loadRiskReward(){
 //Logout
 document.getElementById("logoutBtn").addEventListener("click", () => {
     localStorage.removeItem("token");
-    window.location.href = "../login.html";
+    window.location.href = "../auth.html";
 });
 
 window.onload = loadRiskReward;
