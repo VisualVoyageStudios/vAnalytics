@@ -2,6 +2,7 @@ from sqlalchemy import Column
 from sqlalchemy import String
 from sqlalchemy import Float
 from sqlalchemy import DateTime
+from sqlalchemy import UniqueConstraint
 
 from datetime import datetime
 
@@ -11,6 +12,14 @@ from models.user import Base
 class Trade(Base):
 
     __tablename__ = "trades"
+
+    # MT5 ticket numbers are only unique per broker account, not across all users,
+    # so uniqueness is (account, ticket). A global unique ticket made the second
+    # user to import a colliding ticket silently lose that trade.
+    # (Manual trades have no ticket; NULLs never collide.)
+    __table_args__ = (
+        UniqueConstraint("account_id", "ticket", name="uq_trades_account_ticket"),
+    )
 
     id = Column(
         String,
@@ -60,7 +69,7 @@ class Trade(Base):
     take_profit = Column(
         Float,
         nullable=True
-    )    
+    )
 
     created_at = Column(
         DateTime,
@@ -69,6 +78,5 @@ class Trade(Base):
 
     ticket = Column(
         String,
-        unique=True,
         nullable=True
     )
