@@ -1,5 +1,5 @@
 const token = localStorage.token;
-if(!token) window.location.href = "../login.html";
+if(!token) window.location.href = "../auth.html";
 
 const CURRENCIES = [
     { code:"USD", flag:"🇺🇸" },
