@@ -349,7 +349,7 @@ async def _groq_chat(prompt: str, max_tokens: int) -> str:
                 "Content-Type":  "application/json"
             },
             json={
-                "model":      "llama-3.1-8b-instant",
+                "model":      "llama-3.3-70b-versatile",
                 "max_tokens": max_tokens,
                 "messages":   [{"role": "user", "content": prompt}]
             },
