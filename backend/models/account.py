@@ -56,6 +56,10 @@ class Account(Base):
     )
 
 
-     # ── New: multi-platform support ──────────────────────
+     # ── Multi-platform support ──────────────────────
     platform  = Column(String, default="mt5")   # mt5, mt4, ctrader, deriv
-    api_token = Column(String, nullable=True)   # Deriv token / cTrader access token
+    api_token = Column(String, nullable=True)   # Deriv token / cTrader access token (stored encrypted)
+
+    # The broker's own login number for this account (MT5 "login"). The Sync Agent sends
+    # it so each import lands in the right Voyager account instead of "the first one".
+    external_id = Column(String, nullable=True)
