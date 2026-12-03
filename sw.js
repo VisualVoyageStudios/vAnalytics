@@ -1,4 +1,4 @@
-const CACHE_NAME = "voyager-v42";
+const CACHE_NAME = "voyager-v43";
 const STATIC_ASSETS = [
     "/vAnalytics/",
     "/vAnalytics/about.html",
