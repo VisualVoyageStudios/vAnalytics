@@ -209,7 +209,7 @@ async function loadLiveRates(){
             const row = data.rows?.find(r => r.currency === ccy);
             const cb  = CENTRAL_BANKS.find(c => c.ccy === ccy);
             if(row && cb){
-                cb.prev_rate = cb.rate;
+                cb.prev_rate = row.rate_previous ?? cb.prev_rate;
                 cb.rate      = row.rate;
                 cb.stance    = row.rate_stance;
             }
