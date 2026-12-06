@@ -5,24 +5,18 @@ const CARD_W = 800;
 const CARD_H = 450;
 
 function getWeekRange(){
-    const now    = new Date();
-    const monday = new Date(now);
-    monday.setDate(now.getDate() - now.getDay() + (now.getDay() === 0 ? -6 : 1));
-    monday.setHours(0,0,0,0);
-
-    const sunday = new Date(monday);
-    sunday.setDate(monday.getDate() + 6);
-
-    const fmt = d => d.toLocaleDateString("en-GB", { day:"2-digit", month:"short" });
-    return `${fmt(monday)} – ${fmt(sunday)}`;
+    const { mon, sun } = getWeekBounds();
+    const fmt = d => d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" });
+    return `${fmt(mon)} – ${fmt(sun)}`;
 }
 
-function getWeekDates(){
-    const now    = new Date();
-    const monday = new Date(now);
-    monday.setDate(now.getDate() - now.getDay() + (now.getDay() === 0 ? -6 : 1));
-    monday.setHours(0,0,0,0);
-    return monday;
+function getWeekBounds(){
+    const now  = new Date();
+    const day  = now.getUTCDay();
+    const diff = (day === 0 ? -6 : 1) - day;
+    const mon  = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diff));
+    const sun  = new Date(mon.getTime() + 6 * 86400000);
+    return { mon, sun, monStr: mon.toISOString().slice(0, 10), sunStr: sun.toISOString().slice(0, 10) };
 }
 
 async function generateCard(){
@@ -38,16 +32,11 @@ async function generateCard(){
             getAnalytics(token)
         ]);
 
-        const monday    = getWeekDates();
+        const { monStr, sunStr } = getWeekBounds();
         const weekRange = getWeekRange();
 
         // filter to this week
-        const weekData = heatmap.filter(d => {
-            const date = new Date(d.date);
-            const endOfWeek = new Date(monday);
-            endOfWeek.setDate(monday.getDate() + 6);
-            return date >= monday && date <= endOfWeek;
-        });
+        const weekData = heatmap.filter(d => d.data >= monStr && d.data <= sunStr);
 
         const weekProfit = weekData.reduce((s, d) => s + d.profit, 0);
         const weekTrades = weekData.reduce((s, d) => s + d.trades, 0);
@@ -171,7 +160,7 @@ function renderCanvas(data){
     // ── Stat boxes ──
     const stats = [
         { label: "TRADES",     value: String(data.weekTrades) },
-        { label: "WIN RATE",   value: `${data.winRate}%` },
+        { label: "WIN DAYS",   value: `${data.winRate}%` },
         { label: "STREAK",     value: `${data.streak} ${data.streakType === "win" ? "🔥" : data.streakType === "loss" ? "❄️" : "—"}` },
         { label: "BEST SESSION", value: data.bestSession ? data.bestSession.session : "—" },
     ];
