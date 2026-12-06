@@ -22,6 +22,9 @@ let activeFilters   = { impact: "all", country: "all", surprise: "all" };
 
 
 // ── Value parsing ────────────────────────────────────────────────────
+// For these, a HIGHER number than forecast is bad for the currency
+const LOWER_IS_BETTER = /unemployment|jobless|claims/i;
+function surpriseSign(ev){ return LOWER_IS_BETTER.test(ev.event || "") ? -1 : 1; }
 
 function parseValue(str){
     if(!str || String(str).trim() === "") return { value: null, unit: "", raw: "—" };
@@ -96,7 +99,7 @@ function computeCountryScores() {
 
         const weight  = ev.impact === "high" ? 2 : 1;
         const base    = Math.abs(forecast.value) || 1;
-        const dev     = ((actual.value - forecast.value) / base) * 100;
+        const dev     = ((actual.value - forecast.value) / base) * 100 * surpriseSign(ev);
         const clamped = Math.max(-10, Math.min(10, dev));
 
         sums[ev.country]   += clamped * weight;
@@ -194,7 +197,7 @@ function renderTable() {
             const actual   = parseValue(e.actual);
             const forecast = parseValue(e.forecast);
             if (actual.value === null || forecast.value === null) return false;
-            const diff = actual.value - forecast.value;
+            const diff = (actual.value - forecast.value) * surpriseSign(e);
             return activeFilters.surprise === "positive" ? diff > 0 : diff < 0;
         });
     }
@@ -222,10 +225,11 @@ function renderTable() {
 
         if (released && forecast.value !== null) {
             const diff    = actual.value - forecast.value;
-            const cls     = diff > 0 ? "change-positive" : diff < 0 ? "change-negative" : "change-neutral";
+            const good    = diff * surpriseSign(ev);
+            const cls     = good > 0 ? "change-positive" : good < 0 ? "change-negative" : "change-neutral";
             const sign    = diff > 0 ? "+" : "";
             const barW    = Math.min(40, Math.abs(diff / (Math.abs(forecast.value) || 1)) * 400);
-            const barClr  = diff > 0 ? "#3b82f6" : diff < 0 ? "#ef4444" : "#94a3b8";
+            const barClr  = good > 0 ? "#3b82f6" : good < 0 ? "#ef4444" : "#94a3b8";
             changeHtml = `
                 <span class="${cls}">${sign}${diff.toFixed(2)}${actual.unit}</span>
                 <span class="change-bar" style="background:${barClr};width:${barW}px;"></span>
@@ -265,41 +269,19 @@ function renderTable() {
 
 // ── AI insight (based on REAL data) ──────────────────────────────────
 
+async function callAI(){
+    const res  = await fetch(`${API_URL}/ai/market-insight`, { headers: { "Authorization": `Bearer ${token}` } });
+    const data = await res.json();
+    if(!res.ok || !data.text) throw new Error(data.detail || "No text in response");
+    return data.text;
+}
+
 async function generateAIInsight() {
     const insightEl = document.getElementById("aiInsightText");
     insightEl.innerHTML = `<i class="fas fa-spinner fa-spin" style="margin-right:8px;"></i>Analysing the latest economic calendar…`;
-
-    const released = allEvents.filter(e => parseValue(e.actual).value !== null);
-    const upcoming = allEvents.filter(e => isUpcoming(e.date));
-
-    const releasedSummary = released.slice(-10).map(e => {
-        const a = parseValue(e.actual), f = parseValue(e.forecast);
-        return `${e.country} ${e.event}: actual=${a.raw} forecast=${f.raw}`;
-    }).join("; ");
-
-    const upcomingSummary = upcoming.slice(0, 8).map(e =>
-        `${e.country} ${e.event} (${e.impact}) on ${new Date(e.date).toLocaleDateString()}`
-    ).join("; ");
-
-    const scoresSummary = Object.entries(countryScores)
-        .map(([k, v]) => `${k}:${v > 0 ? "+" : ""}${v}`)
-        .join(", ");
- 
-    const prompt = `You are a senior FX macro analyst. Based on REAL economic calendar data below, write a concise 3-sentence market insight (80-120 words):
-1. What recent real data releases tell us about currency strength
-2. Key upcoming high-impact events traders should watch this week
-3. One actionable bias or pair to watch
-
-Recently released: ${releasedSummary || "limited recent data"}
-Upcoming this week: ${upcomingSummary || "no major events scheduled"}
-Country scores (higher = more bullish): ${scoresSummary}
-
-Professional, direct tone. No bullet points, no headers, plain paragraph only.`;
-
     try {
-        const text = await callAI(prompt);
-        insightEl.innerHTML  = text;
-        insightEl.className  = "";
+        insightEl.textContent = await callAI();      // textContent: AI output is never treated as HTML
+        insightEl.className   = "";
     } catch (err) {
         console.error("AI insight failed:", err);
         insightEl.innerHTML = `<span style="color:var(--muted);">AI insight unavailable right now.</span>`;
