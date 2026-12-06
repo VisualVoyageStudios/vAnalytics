@@ -174,20 +174,10 @@ let weekOffset = 0;
 
 function getWeekDates(offset){
     const now = new Date();
-    const day = now.getDay(); // 0 = Sun ... 6 = Sat
+    const day = now.getUTCDay(); // 0 = Sun ... 6 = Sat
     const diffToMonday = (day === 0 ? -6 : 1) - day;
-
-    const monday = new Date(now);
-    monday.setDate(now.getDate() + diffToMonday + (offset * 7));
-    monday.setHours(0, 0, 0, 0);
-
-    const dates = [];
-    for(let i = 0; i < 7; i++){
-        const d = new Date(monday);
-        d.setDate(monday.getDate() + i);
-        dates.push(d);
-    }
-    return dates;
+    const base = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diffToMonday + offset * 7);
+    return Array.from({ length: 7 }, (_, i) => new Date(base + i * 86400000));   // UTC midnights
 }
 
 async function loadWeekCards(){
@@ -198,7 +188,7 @@ async function loadWeekCards(){
 
     label.textContent = weekOffset === 0
         ? "Current Week"
-        : `${dates[0].toLocaleDateString("en-GB", { day: "2-digit", month: "short" })} - ${dates[6].toLocaleDateString("en-GB", { day: "2-digit", month: "short" })}`;
+        : `${dates[0].toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC"})} - ${dates[6].toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC"})}`;
 
     grid.innerHTML = dates.map(d => {
         const iso     = d.toISOString().slice(0, 10);
@@ -206,8 +196,8 @@ async function loadWeekCards(){
         const profit  = dayData ? dayData.profit : 0;
         const trades  = dayData ? dayData.trades : 0;
         const color   = profit > 0 ? "var(--success)" : profit < 0 ? "var(--danger)" : "var(--muted)";
-        const dayName = d.toLocaleDateString("en-GB", { weekday: "short" });
-        const dayNum  = d.getDate().toString().padStart(2, "0");
+        const dayName = d.toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
+        const dayNum  = d.getUTCDate().toString().padStart(2, "0");
 
         return `
             <div class="metric-card" style="text-align:left;">
@@ -258,12 +248,16 @@ async function loadChallenge(){
         document.getElementById("challengeDesc").textContent = data.description;
 
         const badge = document.getElementById("challengeBadge");
-        if(data.achieved){
-            badge.textContent  = "✅ Completed!";
+        if(data.status === "achieved"){
+            badge.textContent      = "✅ Completed!";
             badge.style.background = "rgba(34,197,94,0.12)";
             badge.style.color      = "var(--success)";
+        } else if(data.status === "failed"){
+            badge.textContent      = "✖ Not achieved";
+            badge.style.background = "rgba(239,68,68,0.12)";
+            badge.style.color      = "var(--danger)";
         } else {
-            badge.textContent  = `${data.days_until_reset}d left`;
+            badge.textContent      = `${data.days_until_reset}d left`;
             badge.style.background = "rgba(59,130,246,0.1)";
             badge.style.color      = "var(--primary)";
         }
@@ -273,8 +267,8 @@ async function loadChallenge(){
         let   barPct     = 0;
 
         if(data.rule_type === "win_rate"){
-            progressEl.textContent = `Win rate: ${data.progress}% (target: ${data.rule_value}%)`;
-            barPct = Math.min(100, (data.progress / data.rule_value) * 100);
+            progressEl.textContent = `Win rate: ${data.progress ?? "—"}${data.progress != null ? "%" : ""} (target: ${data.rule_value}%)`;
+            barPct = Math.min(100, ((data.progress ?? 0) / data.rule_value) * 100);
         } else if(data.rule_type === "profit_target"){
             progressEl.textContent = `Profit: $${data.progress} (target: $${data.rule_value})`;
             barPct = Math.min(100, (data.progress / data.rule_value) * 100);
@@ -289,11 +283,11 @@ async function loadChallenge(){
                 : 0;
         } else if(data.rule_type === "no_loss_streak"){
             progressEl.textContent = `Longest loss streak this week: ${data.progress} (limit: ${data.rule_value})`;
-            barPct = data.achieved ? 100 : Math.min(100, (data.progress / data.rule_value) * 100);
+            barPct = data.status === "failed" ? 100 : Math.min(100, (data.progress / data.rule_value) * 100);
         }
 
         barEl.style.width      = `${barPct}%`;
-        barEl.style.background = data.achieved ? "var(--success)" : "var(--primary)";
+        barEl.style.background = data.status === "failed" ? "var(--danger)" : data.achieved ? "var(--success)" : "var(--primary)";
 
         document.getElementById("challengeReset").textContent =
             `Resets in ${data.days_until_reset} day${data.days_until_reset === 1 ? "" : "s"}`;
