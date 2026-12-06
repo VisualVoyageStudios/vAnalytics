@@ -1,10 +1,6 @@
-// switch from local to live host
 const API_URL = "https://vanalytics.onrender.com";
 
 // ── Global session-expiry handling ───────────────────────────────────
-// Any request to our API that comes back 401 (expired / revoked token, or a
-// deleted account) clears the saved session and sends the user to sign in,
-// instead of leaving them on a half-broken page.
 let _sessionRedirecting = false;
 
 function handleSessionExpired(){
@@ -12,7 +8,7 @@ function handleSessionExpired(){
     localStorage.removeItem("voyager_active_account");
 
     const path = window.location.pathname;
-    if(/\/auth\.html$/.test(path)) return;        // already on the sign-in page
+    if(/\/auth\.html$/.test(path)) return;
     if(_sessionRedirecting) return;
     _sessionRedirecting = true;
 
@@ -66,11 +62,8 @@ if(_savedAccent){
     document.documentElement.style.setProperty("--primary", _savedAccent);
 }
 
-// ── Restore light/dark mode preference ───────────────────
-const _savedMode = localStorage.getItem("voyager_theme");
-if(_savedMode === "light"){
-    document.documentElement.classList.add("light");
-}
+// Light mode is switched off until the pages support it; clear any saved choice
+localStorage.removeItem("voyager_theme");
 
 async function authFetch(url, options = {}){
     const res = await fetch(url, options);
