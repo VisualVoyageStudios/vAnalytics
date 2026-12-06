@@ -405,7 +405,7 @@ function renderHourlyChart(trades){
     const hourlyCount  = Array(24).fill(0);
 
     trades.forEach(trade => {
-        const hour = new Date(trade.created_at).getUTCHours();
+        const hour = new Date(trade.created_at + "Z").getUTCHours();
         hourlyProfit[hour] += trade.profit;
         hourlyCount[hour]  += 1;
     });
