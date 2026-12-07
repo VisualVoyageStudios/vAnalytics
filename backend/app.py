@@ -166,6 +166,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 
 CORS_ORIGINS = [
+    "https://vanalytics.visualvoyagerbsn.workers.dev",
     "https://voyageranalytics.netlify.app",
     "https://visualvoyagestudios.github.io",
     "http://127.0.0.1:5500",
