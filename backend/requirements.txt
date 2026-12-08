@@ -13,3 +13,4 @@ apscheduler
 requests
 beautifulsoup4
 websockets
+cryptography

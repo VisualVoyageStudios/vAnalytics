@@ -145,7 +145,13 @@ with engine.connect() as conn:
             conn.rollback()
 
 
-app = FastAPI()
+# Interactive docs / OpenAPI schema are off in production; set ENABLE_DOCS=1 locally to use them
+_docs_on = os.getenv("ENABLE_DOCS") == "1"
+app = FastAPI(
+    docs_url="/docs" if _docs_on else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _docs_on else None,
+)
 
 limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
@@ -894,6 +900,7 @@ async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
 #  WATCHLIST
 # ─────────────────────────────────────────
 MAX_WATCHLIST_ITEMS = 20
+WATCHLIST_CATEGORIES = {"forex", "metals", "crypto", "indices", "stocks", "commodities", "energy"}
 
 @app.get("/watchlist")
 def get_watchlist(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
@@ -916,12 +923,14 @@ def get_watchlist(current_user=Depends(get_current_user), db: Session = Depends(
 
 @app.post("/watchlist")
 def add_watchlist_item(payload: dict, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
-    symbol   = (payload.get("symbol") or "").strip().upper()
-    category = payload.get("category") or "forex"
-    label    = payload.get("label") or symbol
+    symbol   = str(payload.get("symbol") or "").strip().upper()
+    category = str(payload.get("category") or "forex").strip().lower()
+    label    = str(payload.get("label") or symbol).strip()
 
     if not symbol:
         raise HTTPException(status_code=400, detail="Symbol is required")
+    if len(symbol) > 32 or len(label) > 100 or category not in WATCHLIST_CATEGORIES:
+        raise HTTPException(status_code=400, detail="Invalid symbol, label or category")
 
     existing_count = db.query(WatchlistItem).filter(
         WatchlistItem.user_id == current_user["user_id"]

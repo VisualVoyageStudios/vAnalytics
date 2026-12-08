@@ -47,7 +47,7 @@ function renderTable(trades){
 
         return `
             <tr>
-                <td>${entry.symbol}</td>
+                <td>${esc(entry.symbol)}</td>
                 <td class="${profitClass}">$${entry.profit}</td>
                 <td>${entry.planned_rr !== null ? entry.planned_rr + ":1" : "—"}</td>
                 <td>${entry.realized_rr !== null ? entry.realized_rr + ":1" : "—"}</td>

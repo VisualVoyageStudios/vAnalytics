@@ -163,7 +163,7 @@ async function loadHeatmap(){
             } else {
                 modalTrades.innerHTML = trades.map(t => `
                     <div class="day-modal-trade">
-                        <span style="font-weight: 600;">${t.symbol}</span>
+                        <span style="font-weight: 600;">${esc(t.symbol)}</span>
                         <span style="color: ${t.profit >= 0 ? 'var(--success)' : 'var(--danger)'}; font-weight: 600;">
                             ${t.profit >= 0 ? '+' : ''}$${t.profit}
                         </span>
@@ -217,7 +217,7 @@ async function loadMonthlyTable(){
     data.forEach(month => {
         const row = document.createElement("tr");
         row.innerHTML = `
-            <td>${month.month}</td>
+            <td>${esc(month.month)}</td>
             <td>${month.profit}</td>
             <td>${month.trades}</td>
             <td>${month.win_rate}%</td>

@@ -1,4 +1,4 @@
-const CACHE_NAME = "voyager-v43";
+const CACHE_NAME = "voyager-v44";
 const STATIC_ASSETS = [
     "/vAnalytics/",
     "/vAnalytics/about.html",
@@ -98,18 +98,10 @@ self.addEventListener("activate", event => {
 self.addEventListener("fetch", event => {
     const url = new URL(event.request.url);
 
+    // API responses are per-user and authenticated: never store them in the cache,
+    // or the next person on a shared device could read the previous user's data offline.
+    // Not calling respondWith() lets the browser handle the request normally.
     if(url.hostname === "vanalytics.onrender.com"){
-        event.respondWith(
-            fetch(event.request)
-                .then(res => {
-                    if(event.request.method === "GET" && res.ok){
-                        const clone = res.clone();
-                        caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
-                    }
-                    return res;
-                })
-                .catch(() => caches.match(event.request))
-        );
         return;
     }
 

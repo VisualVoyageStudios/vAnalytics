@@ -1,8 +1,6 @@
 const token = localStorage.token;
 if(!token) window.location.href = "../auth.html";
 
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
-
 document.addEventListener("DOMContentLoaded", () => {
 
     const connectBtn = document.getElementById("connectAccountBtn");

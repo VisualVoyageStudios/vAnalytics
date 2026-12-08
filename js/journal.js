@@ -30,7 +30,7 @@ async function loadJournals(){
             : "var(--muted)";
 
         const tradeLabel = trade
-            ? `${trade.symbol} · ${trade.order_type} · $${trade.profit}`
+            ? `${esc(trade.symbol)} · ${esc(trade.order_type)} · $${esc(trade.profit)}`
             : "Trade not found";
 
         const emotionColors = {
@@ -66,7 +66,7 @@ async function loadJournals(){
                     border-radius: 20px;
                     font-size: 13px;
                     font-weight: 600;
-                ">${entry.emotion}</span>
+                ">${esc(entry.emotion)}</span>
 
                 <span style="
                     font-size: 13px;
@@ -99,13 +99,13 @@ async function loadJournals(){
             ${entry.lesson ? `
             <div style="margin-bottom: 10px;">
                 <p style="font-size: 12px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px;">Lesson</p>
-                <p style="font-size: 14px; line-height: 1.6;">${entry.lesson}</p>
+                <p style="font-size: 14px; line-height: 1.6;">${esc(entry.lesson)}</p>
             </div>` : ""}
 
             ${entry.mistake ? `
             <div>
                 <p style="font-size: 12px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px;">Mistake</p>
-                <p style="font-size: 14px; line-height: 1.6;">${entry.mistake}</p>
+                <p style="font-size: 14px; line-height: 1.6;">${esc(entry.mistake)}</p>
             </div>` : ""}
         `;
 
@@ -227,8 +227,8 @@ function renderChips(field){
         `;
 
         btn.innerHTML = chip.custom
-            ? `${chip.text} <span data-id="${chip.id}" data-field="${field}" style="opacity:0.6; font-size:10px;">✕</span>`
-            : chip.text;
+            ? `${esc(chip.text)} <span data-id="${esc(chip.id)}" data-field="${esc(field)}" style="opacity:0.6; font-size:10px;">✕</span>`
+            : esc(chip.text);
 
         // click chip → append to textarea
         btn.addEventListener("click", (e) => {

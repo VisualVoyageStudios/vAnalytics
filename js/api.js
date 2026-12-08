@@ -1,5 +1,8 @@
 const API_URL = "https://vanalytics.onrender.com";
 
+// Escape any value before putting it in an innerHTML template. Shared by every page that loads api.js
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+
 // ── Global session-expiry handling ───────────────────────────────────
 let _sessionRedirecting = false;
 

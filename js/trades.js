@@ -7,7 +7,6 @@ let filteredTrades = [];
 let currentPage    = 1;
 
 // ── helpers ──────────────────────────────────────────────────────────
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 
 // The API sends UTC timestamps without a "Z"; without it the browser would read them as local time.
 function parseUtc(s){

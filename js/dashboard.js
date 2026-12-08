@@ -51,8 +51,8 @@ async function loadDashboard(){
                 const row = document.createElement("tr");
                 const profitClass = trade.profit >= 0 ? "profit-positive" : "profit-negative";
                 row.innerHTML = `
-                    <td>${trade.symbol}</td>
-                    <td>${trade.order_type}</td>
+                    <td>${esc(trade.symbol)}</td>
+                    <td>${esc(trade.order_type)}</td>
                     <td class="${profitClass}">${trade.profit >= 0 ? "+" : ""}$${trade.profit}</td>
                 `;
                 table.appendChild(row);

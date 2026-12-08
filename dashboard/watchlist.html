@@ -596,20 +596,20 @@ function renderGrid(){
         const icon = CATEGORY_ICONS[item.category]  || "🌐";
 
         return `
-            <div class="wl-card" id="card-${item.id}">
+            <div class="wl-card" id="card-${esc(item.id)}">
                 <div class="wl-card-header">
                     <div class="wl-card-symbol">
                         <span style="font-size:18px;">${icon}</span>
                         <div>
-                            <div class="symbol-name" style="color:white;">${item.label || item.symbol}</div>
-                            <span class="symbol-cat" style="color:${col};">${item.category}</span>
+                            <div class="symbol-name" style="color:white;">${esc(item.label || item.symbol)}</div>
+                            <span class="symbol-cat" style="color:${col};">${esc(item.category)}</span>
                         </div>
                     </div>
                     <div style="display:flex; align-items:center; gap:6px;">
                         <button
                             class="wl-remove-btn"
                             title="Expand chart"
-                            onclick="openFullChart('${item.symbol}', '${item.category}', '${item.label || item.symbol}')"
+                            data-action="expand" data-symbol="${esc(item.symbol)}" data-category="${esc(item.category)}" data-label="${esc(item.label || item.symbol)}"
                             style="color:var(--primary);"
                         >
                             <i class="fas fa-expand"></i>
@@ -617,13 +617,13 @@ function renderGrid(){
                         <button
                             class="wl-remove-btn"
                             title="Remove from watchlist"
-                            onclick="removeSymbol('${item.id}')"
+                            data-action="remove" data-id="${esc(item.id)}"
                         >
                             <i class="fas fa-xmark"></i>
                         </button>
                     </div>
                 </div>
-                <div class="wl-chart" id="chart-${item.id}"></div>
+                <div class="wl-chart" id="chart-${esc(item.id)}"></div>
             </div>
         `;
     }).join("");
@@ -746,6 +746,14 @@ async function addSymbol(symbol, category){
     }
 }
 
+
+// ── Card buttons (data-attributes + delegation: no user text inside inline JS) ──
+document.addEventListener("click", e => {
+    const btn = e.target.closest && e.target.closest("[data-action]");
+    if(!btn) return;
+    if(btn.dataset.action === "expand") openFullChart(btn.dataset.symbol, btn.dataset.category, btn.dataset.label);
+    else if(btn.dataset.action === "remove") removeSymbol(btn.dataset.id);
+});
 
 // ── Remove symbol ─────────────────────────────────────────────────────
 
