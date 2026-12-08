@@ -2,7 +2,8 @@ fastapi
 uvicorn
 sqlalchemy
 bcrypt
-python-jose
+python-jose>=3.4.0
+cryptography>=42
 python-multipart
 email-validator
 python-dotenv
@@ -13,4 +14,3 @@ apscheduler
 requests
 beautifulsoup4
 websockets
-cryptography
