@@ -117,8 +117,9 @@ async function loadPricing(){
         pricing = await res.json();
     } catch(e) { console.error(e); }
 
-    const lifetimePrice = pricing.lifetime_zar ? `R${pricing.lifetime_zar}` : "Contact us";
-    const monthlyPrice  = pricing.monthly_zar  ? `R${pricing.monthly_zar}`  : "Contact us";
+    const zar = n => `R${Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const lifetimePrice = pricing.lifetime_zar ? zar(pricing.lifetime_zar) : "Contact us";
+    const monthlyPrice  = pricing.monthly_zar  ? zar(pricing.monthly_zar)  : "Contact us";
 
     grid.innerHTML = `
         <div class="pricing-card">
