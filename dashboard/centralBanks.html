@@ -228,142 +228,104 @@ window.onload = loadLiveRates;
 
 const CENTRAL_BANKS = [
     {
-        ccy:         "USD",
-        flag:        "🇺🇸",
-        name:        "Federal Reserve",
-        abbr:        "Fed",
-        rate:        4.50,
-        prev_rate:   4.75,
-        stance:      "hold",
-        bias:        "The Fed is in a data-dependent hold, monitoring inflation progress before resuming cuts.",
-        next_meeting:"2025-07-30",
-        last_change: "Cut 25bp — Dec 2024",
-        dot_plot:    "2 cuts projected for 2025",
-        chair:       "Jerome Powell",
-        mandate:     "Dual mandate — price stability + maximum employment"
+        ccy: "USD", flag: "🇺🇸", name: "Federal Reserve", abbr: "Fed",
+        rate: 4.25, prev_rate: 4.00, stance: "hiking",
+        bias: "The Fed raised rates again on 9 December as inflation stays stubborn, and signalled the tightening is not finished.",
+        meetings: ["2027-01-27"],
+        last_change: "Hiked 25bp — 9 Dec 2026",
+        dot_plot: "Projects two more hikes in 2027",
+        chair: "Kevin Warsh",
+        mandate: "Dual mandate — price stability + maximum employment"
     },
     {
-        ccy:         "EUR",
-        flag:        "🇪🇺",
-        name:        "European Central Bank",
-        abbr:        "ECB",
-        rate:        2.15,
-        prev_rate:   2.40,
-        stance:      "cutting",
-        bias:        "The ECB is in an active cutting cycle as eurozone inflation approaches target.",
-        next_meeting:"2025-07-24",
+        ccy: "EUR", flag: "🇪🇺", name: "European Central Bank", abbr: "ECB",
+        rate: 2.50, prev_rate: 2.25, stance: "hiking",
+        bias: "The ECB has turned from easing to tightening this year as the energy shock pushes up inflation. Next decision is due 17 December.",
+        meetings: ["2026-12-17","2027-02-04","2027-03-18","2027-04-29","2027-06-10","2027-07-22","2027-09-09","2027-10-28","2027-12-16"],
+        last_change: "Hiked 25bp — Sep 2026",
+        dot_plot: "Data-dependent — held in October, December decision pending",
+        chair: "Christine Lagarde",
+        mandate: "Price stability — inflation close to 2%"
+    },
+    {
+        ccy: "GBP", flag: "🇬🇧", name: "Bank of England", abbr: "BoE",
+        rate: 4.00, prev_rate: 3.75, stance: "hiking",
+        bias: "The BoE raised Bank Rate in November for the first time since 2023, with inflation expected to approach 5% by mid-2027.",
+        meetings: ["2026-12-17","2027-02-04","2027-03-18","2027-04-29","2027-06-17","2027-07-29","2027-09-16","2027-11-04","2027-12-16"],
+        last_change: "Hiked 25bp — 5 Nov 2026",
+        dot_plot: "Said further hikes may be needed if energy prices stay high",
+        chair: "Andrew Bailey",
+        mandate: "Price stability — 2% CPI target"
+    },
+    {
+        ccy: "JPY", flag: "🇯🇵", name: "Bank of Japan", abbr: "BoJ",
+        rate: 1.25, prev_rate: 1.00, stance: "hiking",
+        bias: "The BoJ has raised rates twice this year and is widely expected to hike again to 1.50% on 18 December, the highest since 1995.",
+        meetings: ["2026-12-18"],
+        last_change: "Hiked 25bp — 18 Sep 2026",
+        dot_plot: "Hike to 1.50% widely expected at the December meeting",
+        chair: "Kazuo Ueda",
+        mandate: "Price stability — 2% inflation target"
+    },
+    {
+        ccy: "AUD", flag: "🇦🇺", name: "Reserve Bank of Australia", abbr: "RBA",
+        rate: 4.85, prev_rate: 4.60, stance: "hiking",
+        bias: "The RBA raised the cash rate in November and held at its 8 December meeting.",
+        meetings: ["2027-02-09"],
+        last_change: "Hiked — Nov 2026",
+        dot_plot: "On hold after November hike — data-dependent",
+        chair: "Michele Bullock",
+        mandate: "Price stability + full employment — 2-3% inflation"
+    },
+    {
+        ccy: "CAD", flag: "🇨🇦", name: "Bank of Canada", abbr: "BoC",
+        rate: 2.75, prev_rate: 2.50, stance: "hiking",
+        bias: "The BoC has raised rates twice in two months (October and 9 December) to contain inflation.",
+        meetings: ["2027-01-27"],
+        last_change: "Hiked 25bp — 9 Dec 2026",
+        dot_plot: "Tightening under way — next announcement 27 Jan",
+        chair: "Tiff Macklem",
+        mandate: "Price stability — 1-3% inflation target band"
+    },
+    {
+        ccy: "NZD", flag: "🇳🇿", name: "Reserve Bank of New Zealand", abbr: "RBNZ",
+        rate: 3.00, prev_rate: 2.75, stance: "hiking",
+        bias: "The RBNZ raised the OCR on 9 December, reversing its earlier cutting cycle.",
+        meetings: ["2027-02-10"],
+        last_change: "Hiked 25bp — 9 Dec 2026",
+        dot_plot: "Tightening under way — next review 10 Feb",
+        chair: "Adrian Orr",
+        mandate: "Price stability — 1-3% CPI target"
+    },
+    {
+        ccy: "CHF", flag: "🇨🇭", name: "Swiss National Bank", abbr: "SNB",
+        rate: 0.00, prev_rate: 0.25, stance: "hold", 
+        bias: "The SNB held at 0% on 10 December. It is the one major bank not tightening, with franc strength keeping inflation low.",
+        meetings: ["2027-03-18"],
         last_change: "Cut 25bp — Jun 2025",
-        dot_plot:    "Further cuts expected if disinflation continues",
-        chair:       "Christine Lagarde",
-        mandate:     "Price stability — inflation close to 2%"
+        dot_plot: "Forecasts see no hike before mid-2027 at the earliest",
+        chair: "Martin Schlegel",
+        mandate: "Price stability — CPI below 2%"
     },
     {
-        ccy:         "GBP",
-        flag:        "🇬🇧",
-        name:        "Bank of England",
-        abbr:        "BoE",
-        rate:        4.25,
-        prev_rate:   4.50,
-        stance:      "cutting",
-        bias:        "The BoE has begun a gradual easing cycle but remains cautious given sticky services inflation.",
-        next_meeting:"2025-08-07",
-        last_change: "Cut 25bp — May 2025",
-        dot_plot:    "Gradual pace — one cut per quarter expected",
-        chair:       "Andrew Bailey",
-        mandate:     "Price stability — 2% CPI target"
-    },
-    {
-        ccy:         "JPY",
-        flag:        "🇯🇵",
-        name:        "Bank of Japan",
-        abbr:        "BoJ",
-        rate:        0.50,
-        prev_rate:   0.25,
-        stance:      "hiking",
-        bias:        "The BoJ is cautiously normalising policy after decades of ultra-loose settings. Further hikes expected if wage growth sustains.",
-        next_meeting:"2025-07-31",
-        last_change: "Hiked 25bp — Jan 2025",
-        dot_plot:    "Gradual hiking path — terminal rate uncertain",
-        chair:       "Kazuo Ueda",
-        mandate:     "Price stability — 2% inflation target"
-    },
-    {
-        ccy:         "AUD",
-        flag:        "🇦🇺",
-        name:        "Reserve Bank of Australia",
-        abbr:        "RBA",
-        rate:        3.85,
-        prev_rate:   4.10,
-        stance:      "cutting",
-        bias:        "The RBA has begun easing as inflation moderates, but remains cautious given a tight labour market.",
-        next_meeting:"2025-08-05",
-        last_change: "Cut 25bp — May 2025",
-        dot_plot:    "2-3 cuts expected through 2025",
-        chair:       "Michele Bullock",
-        mandate:     "Price stability + full employment — 2-3% inflation"
-    },
-    {
-        ccy:         "CAD",
-        flag:        "🇨🇦",
-        name:        "Bank of Canada",
-        abbr:        "BoC",
-        rate:        2.75,
-        prev_rate:   3.00,
-        stance:      "hold",
-        bias:        "The BoC has paused its cutting cycle to assess the impact of US tariff uncertainty on the Canadian economy.",
-        next_meeting:"2025-07-30",
-        last_change: "Cut 25bp — Mar 2025",
-        dot_plot:    "On hold — tariff impact assessment ongoing",
-        chair:       "Tiff Macklem",
-        mandate:     "Price stability — 1-3% inflation target band"
-    },
-    {
-        ccy:         "NZD",
-        flag:        "🇳🇿",
-        name:        "Reserve Bank of New Zealand",
-        abbr:        "RBNZ",
-        rate:        3.25,
-        prev_rate:   3.50,
-        stance:      "cutting",
-        bias:        "The RBNZ is actively cutting as the NZ economy slows and inflation falls toward the 1-3% band.",
-        next_meeting:"2025-07-09",
-        last_change: "Cut 25bp — Apr 2025",
-        dot_plot:    "Further cuts likely into late 2025",
-        chair:       "Adrian Orr",
-        mandate:     "Price stability — 1-3% CPI target"
-    },
-    {
-        ccy:         "CHF",
-        flag:        "🇨🇭",
-        name:        "Swiss National Bank",
-        abbr:        "SNB",
-        rate:        0.00,
-        prev_rate:   0.25,
-        stance:      "hold",
-        bias:        "The SNB has cut to near-zero and is on hold, monitoring franc appreciation and global inflation trends.",
-        next_meeting:"2025-09-18",
-        last_change: "Cut 25bp — Mar 2025",
-        dot_plot:    "Near lower bound — negative rates possible if needed",
-        chair:       "Martin Schlegel",
-        mandate:     "Price stability — CPI below 2%"
-    },
-    {
-        ccy:         "ZAR",
-        flag:        "🇿🇦",
-        name:        "South African Reserve Bank",
-        abbr:        "SARB",
-        rate:        7.50,
-        prev_rate:   7.75,
-        stance:      "cutting",
-        bias:        "The SARB has begun a cautious easing cycle as inflation eases, but rand volatility and fiscal risks keep cuts measured.",
-        next_meeting:"2025-07-17",
-        last_change: "Cut 25bp — May 2025",
-        dot_plot:    "Gradual cuts — watching rand and fiscal trajectory",
-        chair:       "Lesetja Kganyago",
-        mandate:     "Price stability — 3-6% inflation target"
+        ccy: "ZAR", flag: "🇿🇦", name: "South African Reserve Bank", abbr: "SARB",
+        rate: 7.25, prev_rate: 7.00, stance: "hiking",
+        bias: "The SARB hiked in September, then held at 7.25% in November, calling it 'a pause for now' with inflation at 5.2%.",
+        meetings: ["2027-01-28"],
+        last_change: "Hiked 25bp — Sep 2026",
+        dot_plot: "Paused — rising inflation keeps further hikes open",
+        chair: "Lesetja Kganyago",
+        mandate: "Price stability — 3-6% inflation target"
     }
 ];
 
+// Pick each bank's next meeting that is still in the future
+(function () {
+    const today = new Date().toISOString().slice(0, 10);
+    CENTRAL_BANKS.forEach(cb => {
+        cb.next_meeting = cb.meetings.find(d => d >= today) || cb.meetings[cb.meetings.length - 1];
+    });
+})();
 
 function daysUntil(dateStr){
     const diff = new Date(dateStr) - new Date();
