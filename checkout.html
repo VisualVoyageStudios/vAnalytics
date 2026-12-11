@@ -619,7 +619,7 @@
 
         <div class="info-box">
             <i class="fas fa-circle-info"></i>
-            Send the <strong style="color:white;">exact amount</strong> in your chosen cryptocurrency.
+            Send <strong id="cryptoUsd" style="color:white;">$24.99</strong> (USD value at the time you send) in your chosen cryptocurrency.
             Payments are confirmed after network confirmation (usually 10–30 minutes).
             Include your email in the transaction memo/note where possible.
         </div>
@@ -742,8 +742,8 @@
 // ── Plan state ──────────────────────────────────────────────────────
 
 const PLANS = {
-    monthly:  { label: "Monthly Plan",  zar: "R359.99",   usd: "$20.00" },
-    lifetime: { label: "Lifetime Plan", zar: "R1,799.99", usd: "$99.00" }
+    monthly:  { label: "Monthly Plan",  zar: "R359.99",   usd: "$24.99", usdAmount: "24.99" },
+    lifetime: { label: "Lifetime Plan", zar: "R1,799.99", usd: "$99.99", usdAmount: "99.99" }
 };
 
 // Replace with your actual PayPal.me link once created
@@ -771,9 +771,8 @@ function selectPlan(plan){
 }
 
 function updatePayPalLink(){
-    const p    = PLANS[selectedPlan];
-    const note = encodeURIComponent(`Voyager Analytics ${p.label}`);
-    document.getElementById("paypalLink").href = `${PAYPAL_ME}/${note}`;
+    const p = PLANS[selectedPlan];
+    document.getElementById("paypalLink").href = `${PAYPAL_ME}/${p.usdAmount}USD`;
 }
 
 function updateWhatsAppLink(){
