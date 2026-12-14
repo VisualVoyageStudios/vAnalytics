@@ -310,6 +310,29 @@ def warm_economic_calendar_cache():
         economic_calendar_cache["timestamp"] = ts
         print(f"Warmed economic calendar cache from disk ({len(data)} events)")
 
+@app.on_event("startup")
+def warm_calendar_history():
+    try:
+        _load_calendar_history()
+        print(f"Calendar history loaded ({len(calendar_history['events'])} events)", flush=True)
+    except Exception as e:
+        print(f"Calendar history load failed: {e}", flush=True)
+
+
+def _run_calendar_refresh():
+    try:
+        asyncio.run(_load_calendar(force=True))
+    except Exception as e:
+        print(f"Calendar background refresh failed: {e}", flush=True)
+
+
+cot_scheduler.add_job(
+    _run_calendar_refresh,
+    trigger=CronTrigger(hour="*/3", minute=20),   # keeps the history growing even when nobody opens the page
+    id="calendar_refresh",
+    replace_existing=True
+)
+
 # Currency Strength warm start-up
 @app.on_event("startup")
 def warm_currency_strength_cache():
@@ -2169,6 +2192,110 @@ scorecard_cache = {}
 SCORECARD_CACHE_TTL = 3600  # 1 hour
 
 
+# One row per indicator. ForexFactory names the same release differently per country
+# ("ISM Manufacturing PMI", "German Flash Manufacturing PMI", "Ivey PMI"…), so each row has several keywords.
+#  (key, section, label, keywords, exclude, prefer, invert, only_for)   invert: lower number = better
+SCORECARD_INDICATORS = [
+    ("gdp",      "growth",    "GDP Growth",          ["GDP"], ["price index", "deflator"], None, False, None),
+    ("mfg",      "growth",    "Manufacturing PMI",   ["Manufacturing PMI", "ISM Manufacturing", "Ivey PMI", "Manufacturing Index"], [], None, False, None),
+    ("svc",      "growth",    "Services PMI",        ["Services PMI", "ISM Services", "ISM Non-Manufacturing", "Non-Manufacturing"], [], None, False, None),
+    ("retail",   "growth",    "Retail Sales",        ["Retail Sales"], [], None, False, None),
+    ("conf",     "growth",    "Confidence / Sentiment", ["Consumer Confidence", "Consumer Sentiment", "Consumer Climate",
+                                                        "Business Confidence", "Business Climate", "ZEW", "Ifo", "Economic Sentiment"], [], None, False, None),
+    ("cpi",      "inflation", "CPI",                 ["CPI", "Consumer Price Index"], [], "y/y", False, None),
+    ("ppi",      "inflation", "PPI",                 ["PPI", "Producer Price"], [], None, False, None),
+    ("pce",      "inflation", "PCE",                 ["PCE"], [], None, False, {"USD"}),
+    ("emp",      "jobs",      "Employment",          ["Employment Change", "Non-Farm Payroll", "NFP"], ["adp", "unemployment", "claimant"], None, False, None),
+    ("unemp",    "jobs",      "Unemployment",        ["Unemployment Rate", "Unemployment Change"], [], None, True, None),
+    ("claims",   "jobs",      "Jobless Claims",      ["Jobless Claims", "Unemployment Claims"], [], None, True, {"USD"}),
+    ("claimant", "jobs",      "Claimant Count",      ["Claimant Count"], [], None, True, {"GBP"}),
+    ("adp",      "jobs",      "ADP Employment",      ["ADP"], [], None, False, {"USD"}),
+    ("wages",    "jobs",      "Wage Growth",         ["Average Earnings", "Wage Price", "Average Hourly Earnings"], [], None, False, None),
+]
+_SCORING_KEYWORDS = sorted({k.lower() for row in SCORECARD_INDICATORS for k in row[3]} | {"pmi"})
+
+
+def _matches_scoring(title_lower: str) -> bool:
+    """True if a (low-impact) event is one the scorecard could use — those get stored in the history
+    even though they are not shown on the public calendar."""
+    return any(k in title_lower for k in _SCORING_KEYWORDS)
+
+
+def _find_event(events, keywords, country, exclude=(), prefer=None):
+    """Latest *released* event for a country whose title matches a keyword.
+    exclude: title fragments to skip (e.g. 'adp' when we want the official jobs number)
+    prefer:  fragment to favour among releases from the same month (e.g. 'y/y' for CPI)
+    Surprise is measured against the forecast; if there is none, against the previous release
+    (basis='previous') so releases without a published forecast still count."""
+    hits = []
+    for ev in events:
+        if ev.get("country") != country:
+            continue
+        title = (ev.get("event") or "").lower()
+        if not any(k.lower() in title for k in keywords):
+            continue
+        if any(x.lower() in title for x in exclude):
+            continue
+        actual = (ev.get("actual") or "").strip()
+        if not actual or actual == "—":
+            continue
+        hits.append(ev)
+    if not hits:
+        return {"actual": "—", "forecast": "—", "surprise": None}
+    hits.sort(key=lambda e: e.get("date", ""), reverse=True)
+    pick = hits[0]
+    if prefer:
+        pick = next((e for e in hits
+                     if prefer.lower() in (e.get("event") or "").lower()
+                     and e.get("date", "")[:7] == hits[0].get("date", "")[:7]), hits[0])
+
+    def diff(a, b):
+        x, y = _parse_cal_value(a), _parse_cal_value(b)
+        return None if x is None or y is None else round(x - y, 2)
+
+    surprise, basis = diff(pick["actual"], pick.get("forecast")), "forecast"
+    if surprise is None:
+        surprise = diff(pick["actual"], pick.get("previous"))
+        basis = "previous" if surprise is not None else None
+    return {
+        "actual":   pick["actual"],
+        "forecast": pick.get("forecast") or "—",
+        "previous": pick.get("previous") or "—",
+        "surprise": surprise,
+        "basis":    basis,
+        "event":    pick.get("event", ""),
+        "date":     (pick.get("date") or "")[:10],
+    }
+
+
+@app.get("/fundamentals/debug")
+async def debug_scorecard(asset: str = Query("USD"), admin=Depends(require_admin)):
+    """Admin only. Shows which calendar event each Edge Finder row matched, and every event title we
+    have seen for that country — use it to spot names the keywords don't cover yet."""
+    events = _calendar_for_scoring()
+    rows = []
+    for key, section, label, kws, excl, prefer, invert, only in SCORECARD_INDICATORS:
+        if only and asset not in only:
+            continue
+        ev = _find_event(events, kws, asset, excl, prefer)
+        rows.append({"indicator": label, "section": section, "matched": ev.get("event"),
+                     "actual": ev["actual"], "date": ev.get("date"), "basis": ev.get("basis")})
+    titles = {}
+    for e in events:
+        if e.get("country") == asset:
+            t = titles.setdefault(e.get("event", ""), {"seen": 0, "released": 0, "latest": ""})
+            t["seen"] += 1
+            t["released"] += 1 if (e.get("actual") or "").strip() else 0
+            t["latest"] = max(t["latest"], (e.get("date") or "")[:10])
+    return {
+        "asset": asset,
+        "history_events": len(calendar_history["events"]),
+        "newest_event": max((v.get("date", "") for v in calendar_history["events"].values()), default=None),
+        "indicators": rows,
+        "titles_seen": dict(sorted(titles.items())),
+    }
+
+
 @app.get("/fundamentals/scorecard")
 async def get_scorecard(
     asset: str = Query("USD"),
@@ -2187,24 +2314,10 @@ async def get_scorecard(
 
     # ── Pull economic calendar events ────────────────────────────────
     # Reuse existing calendar cache if warm
-    cal_events = economic_calendar_cache.get("data") or []
+    cal_events = _calendar_for_scoring()
 
-    def find_event(keywords: list, country: str):
-        """Find most recent released event matching keywords for a country."""
-        for ev in sorted(cal_events, key=lambda e: e.get("date",""), reverse=True):
-            if ev.get("country") != country:
-                continue
-            title = ev.get("event","").lower()
-            if any(k.lower() in title for k in keywords):
-                actual   = ev.get("actual","")
-                forecast = ev.get("forecast","")
-                if actual and actual not in ("", "—"):
-                    return {
-                        "actual":   actual,
-                        "forecast": forecast,
-                        "surprise": _calc_surprise(actual, forecast)
-                    }
-        return {"actual": "—", "forecast": "—", "surprise": None}
+    def find_event(keywords: list, country: str, exclude=(), prefer=None):
+        return _find_event(cal_events, keywords, country, exclude, prefer)
 
     def _calc_surprise(actual_str, forecast_str):
         # Same units as the release ("150K" vs "140K" -> +10). The old version turned
@@ -2235,101 +2348,39 @@ async def get_scorecard(
     else:
         country = asset  # calendar uses currency code as country
 
-        # Growth bias
-        gdp_ev  = find_event(["GDP"], country)
-        mfg_ev  = find_event(["Manufacturing PMI", "ISM Manufacturing"], country)
-        svc_ev  = find_event(["Services PMI", "ISM Services", "ISM Non-Manufacturing"], country)
-        ret_ev  = find_event(["Retail Sales"], country)
-        conf_ev = find_event(["Consumer Confidence", "Consumer Sentiment"], country)
+        built = {"growth": [], "inflation": [], "jobs": []}
+        for key, section, label, kws, excl, prefer, invert, only in SCORECARD_INDICATORS:
+            if only and country not in only:          # e.g. ADP / jobless claims / PCE are US-only
+                continue
+            ev = find_event(kws, country, exclude=excl, prefer=prefer)
+            built[section].append({"label": label, "data": ev, "bias": bias_from_surprise(ev["surprise"], invert=invert)})
+        growth_items, inflation_items, jobs_items = built["growth"], built["inflation"], built["jobs"]
 
-        growth_items = [
-            {"label": "GDP Growth",         "data": gdp_ev,  "bias": bias_from_surprise(gdp_ev["surprise"])},
-            {"label": "Manufacturing PMI",   "data": mfg_ev,  "bias": bias_from_surprise(mfg_ev["surprise"])},
-            {"label": "Services PMI",        "data": svc_ev,  "bias": bias_from_surprise(svc_ev["surprise"])},
-            {"label": "Retail Sales MoM",    "data": ret_ev,  "bias": bias_from_surprise(ret_ev["surprise"])},
-            {"label": "Consumer Confidence", "data": conf_ev, "bias": bias_from_surprise(conf_ev["surprise"])},
-        ]
-        growth_score = _section_score(growth_items)
+        growth    = _section_summary(growth_items)
+        inflation = _section_summary(inflation_items)
+        jobs      = _section_summary(jobs_items)
+        cot_data  = await _get_cot_bias(asset)
+        macro     = await _get_macro_score(asset)          # None when unavailable
+        macro_norm = max(-1.0, min(1.0, macro / 2)) if macro is not None else 0.0
 
-        # Inflation bias
-        cpi_ev = find_event(["CPI", "Consumer Price Index"], country)
-        ppi_ev = find_event(["PPI", "Producer Price"], country)
-        pce_ev = find_event(["PCE"], country)
-
-        inflation_items = [
-            {"label": "CPI YoY",  "data": cpi_ev, "bias": bias_from_surprise(cpi_ev["surprise"])},
-            {"label": "PPI YoY",  "data": ppi_ev, "bias": bias_from_surprise(ppi_ev["surprise"])},
-            {"label": "PCE YoY",  "data": pce_ev, "bias": bias_from_surprise(pce_ev["surprise"])},
-        ]
-        inflation_score = _section_score(inflation_items)
-
-        # Jobs bias
-        nfp_ev    = find_event(["Non-Farm Payroll", "Employment Change", "NFP"], country)
-        unemp_ev  = find_event(["Unemployment Rate"], country)
-        claims_ev = find_event(["Jobless Claims", "Unemployment Claims"], country)
-        adp_ev    = find_event(["ADP"], country)
-
-        jobs_items = [
-            {"label": "Employment",      "data": nfp_ev,   "bias": bias_from_surprise(nfp_ev["surprise"])},
-            {"label": "Unemployment %",  "data": unemp_ev, "bias": bias_from_surprise(unemp_ev["surprise"], invert=True)},
-            {"label": "Jobless Claims",  "data": claims_ev,"bias": bias_from_surprise(claims_ev["surprise"], invert=True)},
-            {"label": "ADP Employment",  "data": adp_ev,   "bias": bias_from_surprise(adp_ev["surprise"])},
-        ]
-        jobs_score = _section_score(jobs_items)
-
-        # COT bias (from DB if available)
-        cot_data = await _get_cot_bias(asset)
-
-        # Macro score from existing matrix
-        macro_score = await _get_macro_score(asset)
-
-        # Composite score
-        weights = {
-            "growth":    0.30,
-            "inflation": 0.25,
-            "jobs":      0.25,
-            "cot":       0.20,
-        }
-
-        composite = round(
-            growth_score    * weights["growth"]    +
-            inflation_score * weights["inflation"] +
-            jobs_score      * weights["jobs"]      +
-            (cot_data.get("score", 0) or 0) * weights["cot"],
-            2
-        )
-
-        # Overall bias label
-        overall_bias = (
-            "Very Bullish"  if composite >= 0.6  else
-            "Bullish"       if composite >= 0.2  else
-            "Very Bearish"  if composite <= -0.6 else
-            "Bearish"       if composite <= -0.2 else
-            "Neutral"
-        )
+        composite, coverage = _combine_scores([
+            (growth["score"],    0.25, growth["scored"]),
+            (inflation["score"], 0.20, inflation["scored"]),
+            (jobs["score"],      0.20, jobs["scored"]),
+            (cot_data["score"],  0.15, cot_data["has_data"]),
+            (macro_norm,         0.20, macro is not None),
+        ])
 
         result = {
-            "asset":        asset,
-            "composite":    composite,
-            "overall_bias": overall_bias,
-            "macro_score":  macro_score,
+            "asset":           asset,
+            "composite":       composite,
+            "overall_bias":    _overall_bias(composite, coverage),
+            "coverage":        coverage,
+            "macro_score":     macro,
+            "calendar_events": len(cal_events),
+            "updated_at":      datetime.utcnow().isoformat(),
             "sections": {
-                "growth": {
-                    "bias":  _section_bias(growth_score),
-                    "score": growth_score,
-                    "items": growth_items
-                },
-                "inflation": {
-                    "bias":  _section_bias(inflation_score),
-                    "score": inflation_score,
-                    "items": inflation_items
-                },
-                "jobs": {
-                    "bias":  _section_bias(jobs_score),
-                    "score": jobs_score,
-                    "items": jobs_items
-                },
-                "cot": cot_data
+                "growth": growth, "inflation": inflation, "jobs": jobs, "cot": cot_data
             }
         }
 
@@ -2338,10 +2389,16 @@ async def get_scorecard(
     return result
 
 
+def _scored(i) -> bool:
+    """An item only counts toward a score if it was released AND we can judge it:
+    either it has a forecast to beat/miss, or it carries its own bias (e.g. the USD rate)."""
+    return i["data"]["actual"] != "—" and (i["data"].get("surprise") is not None or i["bias"] != "neutral")
+
+
 def _section_score(items: list) -> float:
     """Convert list of bias items to a score between -1 and +1."""
     mapping = {"bullish": 1, "neutral": 0, "bearish": -1}
-    scores  = [mapping.get(i["bias"], 0) for i in items if i["data"]["actual"] != "—"]
+    scores  = [mapping.get(i["bias"], 0) for i in items if _scored(i)]
     return round(sum(scores) / len(scores), 2) if scores else 0.0
 
 
@@ -2353,9 +2410,40 @@ def _section_bias(score: float) -> str:
     return "Neutral"
 
 
+def _section_summary(items: list) -> dict:
+    score  = _section_score(items)
+    scored = any(_scored(i) for i in items)
+    return {
+        "bias":     _section_bias(score) if scored else "No Data",
+        "score":    score,
+        "scored":   scored,                                          # counts toward the composite
+        "has_data": any(i["data"]["actual"] != "—" for i in items),  # something was released
+        "items":    items,
+    }
+
+
+def _combine_scores(parts):
+    """parts: [(score -1..1, weight, available)]. Averages only what we actually have,
+    so missing inputs no longer drag every asset toward 'Neutral'.
+    Returns (composite, coverage) where coverage is the share of total weight that had data."""
+    total  = sum(w for _, w, _ in parts)
+    usable = sum(w for _, w, ok in parts if ok)
+    if not usable:
+        return 0.0, 0.0
+    return round(sum(sc * w for sc, w, ok in parts if ok) / usable, 2), round(usable / total, 2)
+
+
+def _overall_bias(composite: float, coverage: float) -> str:
+    if not coverage:
+        return "No Data"
+    return ("Very Bullish" if composite >= 0.6 else "Bullish" if composite >= 0.2 else
+            "Very Bearish" if composite <= -0.6 else "Bearish" if composite <= -0.2 else "Neutral")
+
+
 # COT DATA
 async def _get_cot_bias(currency: str) -> dict:
-    """Pull latest COT positioning from DB."""
+    """Latest COT positioning for an asset. Score = share of large-spec positions that are net long
+    (-1 all short … +1 all long) — independent of how big the contract's open interest is."""
     db = SessionLocal()
     try:
         rows = (
@@ -2366,47 +2454,46 @@ async def _get_cot_bias(currency: str) -> dict:
             .all()
         )
         if not rows:
-            return {"has_data": False, "score": 0}
+            return {"has_data": False, "score": 0, "bias": "No Data"}
 
         current  = rows[0]
         previous = rows[1] if len(rows) > 1 else None
 
         net      = current.net_position
         oi       = current.open_interest or 1
+        gross    = (current.large_spec_long or 0) + (current.large_spec_short or 0)
         long_pct = round((current.large_spec_long  / oi) * 100, 1)
         short_pct= round((current.large_spec_short / oi) * 100, 1)
         change   = round(net - previous.net_position, 0) if previous else 0
-
-        # Score: positive net = bullish, scaled to -1..+1
-        score = max(-1, min(1, net / max(oi * 0.1, 1)))
+        score    = round(max(-1, min(1, net / gross)), 2) if gross else 0
 
         return {
-            "has_data":    True,
-            "net_position":net,
-            "long_pct":    long_pct,
-            "short_pct":   short_pct,
-            "change":      change,
-            "bias":        "bullish" if net > 0 else "bearish" if net < 0 else "neutral",
-            "score":       round(score, 2)
+            "has_data":     True,
+            "net_position": net,
+            "long_pct":     long_pct,
+            "short_pct":    short_pct,
+            "change":       change,
+            "bias":         _section_bias(score),
+            "score":        score,
+            "report_date":  current.report_date.isoformat(),
         }
     except Exception as e:
         print(f"COT bias error: {e}")
-        return {"has_data": False, "score": 0}
+        return {"has_data": False, "score": 0, "bias": "No Data"}
     finally:
         db.close()
 
 
-async def _get_macro_score(currency: str) -> float:
-    """Pull overall macro score from existing macro matrix cache."""
+async def _get_macro_score(currency: str):
+    """Overall macro score (-2..+2) from the Macro Matrix, or None if it can't be had quickly."""
     try:
         matrix = macro_matrix_cache.get("data")
         if not matrix:
-            # don't re-trigger full matrix build — just return 0 if not cached
-            return 0
+            matrix = await asyncio.wait_for(_compute_macro_matrix(), timeout=20)
         row = next((r for r in matrix["rows"] if r["currency"] == currency), None)
-        return row["overall_score"] if row else 0
+        return row["overall_score"] if row else None
     except Exception:
-        return 0
+        return None
 
 
 async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, bias_from_surprise) -> dict:
@@ -2425,10 +2512,12 @@ async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, 
     }
 
     # safe cache access — don't crash if matrix hasn't been fetched yet
-    matrix_data = macro_matrix_cache.get("data") or {}
-    usd_rates   = matrix_data.get("rows", [])
-    usd_row     = next((r for r in usd_rates if r["currency"] == "USD"), {})
-    usd_rate    = usd_row.get("rate") or 0
+    # (old code read the Macro Matrix cache — which is empty after a restart — so the rate silently became 0
+    #  and every metal got a fake "bullish: rates are low" reading)
+    try:
+        usd_rate = ((await fetch_policy_rates()).get("USD") or {}).get("rate") or 0
+    except Exception:
+        usd_rate = 0
 
     usd_cpi  = find_event(["CPI", "Consumer Price Index"], "USD")
     usd_nfp  = find_event(["Non-Farm Payroll", "NFP", "Employment Change"], "USD")
@@ -2437,7 +2526,7 @@ async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, 
 
     cpi_surprise = usd_cpi.get("surprise")
     cpi_bias     = "bullish" if (cpi_surprise or 0) > 0 else "bearish" if (cpi_surprise or 0) < 0 else "neutral"
-    rate_bias    = "bearish" if usd_rate >= 4 else "neutral" if usd_rate >= 2 else "bullish"
+    rate_bias    = "neutral" if not usd_rate else "bearish" if usd_rate >= 4 else "neutral" if usd_rate >= 2 else "bullish"
     nfp_surprise = usd_nfp.get("surprise")
     nfp_bias     = "bearish" if (nfp_surprise or 0) > 0 else "bullish" if (nfp_surprise or 0) < 0 else "neutral"
     pmi_bias     = bias_from_surprise(china_pmi.get("surprise"))
@@ -2472,21 +2561,30 @@ async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, 
             {"label": "NFP (construction demand)",      "data": usd_nfp,   "bias": nfp_bias},
         ]
 
-    score        = _section_score(items)
-    overall_bias = _section_bias(score)
+    drivers      = _section_summary(items)
+    cot          = await _get_cot_bias(asset)
+    composite, coverage = _combine_scores([
+        (drivers["score"], 0.70, drivers["scored"]),
+        (cot["score"],     0.30, cot["has_data"]),
+    ])
+    cpi_sec = _section_summary([{"label": "CPI", "data": usd_cpi, "bias": cpi_bias}])
+    nfp_sec = _section_summary([{"label": "NFP", "data": usd_nfp, "bias": nfp_bias}])
 
     return {
-        "asset":        asset,
-        "name":         METAL_NAMES.get(asset, asset),
-        "composite":    score,
-        "overall_bias": overall_bias,
-        "drivers":      METAL_DRIVERS.get(asset, []),
-        "macro_score":  score,
+        "asset":           asset,
+        "name":            METAL_NAMES.get(asset, asset),
+        "composite":       composite,
+        "overall_bias":    _overall_bias(composite, coverage),
+        "coverage":        coverage,
+        "drivers":         METAL_DRIVERS.get(asset, []),
+        "macro_score":     None,
+        "calendar_events": len(cal_events),
+        "updated_at":      datetime.utcnow().isoformat(),
         "sections": {
-            "growth":    {"bias": overall_bias, "score": score, "items": items},
-            "inflation": {"bias": cpi_bias,     "score": round((1 if cpi_bias=="bullish" else -1 if cpi_bias=="bearish" else 0), 2), "items": [{"label":"CPI","data":usd_cpi,"bias":cpi_bias}]},
-            "jobs":      {"bias": nfp_bias,     "score": round((1 if nfp_bias=="bullish" else -1 if nfp_bias=="bearish" else 0), 2), "items": [{"label":"NFP","data":usd_nfp,"bias":nfp_bias}]},
-            "cot":       {"has_data": False, "score": 0}
+            "growth":    drivers,
+            "inflation": cpi_sec,
+            "jobs":      nfp_sec,
+            "cot":       cot,
         }
     }
 
@@ -2720,12 +2818,62 @@ async def _fetch_calendar_once(client, url, headers):
     return data, None
 
 
+# ── Released-event history ───────────────────────────────────────────
+# The free calendar feed only ever contains the current week, so on most days
+# half the indicators Edge Finder needs (GDP, PMI, PPI, ADP…) simply aren't in it.
+# Keep every event we have ever seen for ~5 months so "latest release" lookups work.
+CALENDAR_HISTORY_KEY  = "calendar_history"
+CALENDAR_HISTORY_DAYS = 150
+calendar_history = {"events": {}, "loaded": False}
+
+
+def _history_key(ev):
+    return f"{ev.get('event','')}|{ev.get('country','')}|{ev.get('date','')}"
+
+
+def _load_calendar_history():
+    data, _ = load_persistent_cache(CALENDAR_HISTORY_KEY)
+    if isinstance(data, list):
+        for ev in data:
+            calendar_history["events"][_history_key(ev)] = ev
+    calendar_history["loaded"] = True
+
+
+def _merge_calendar_history(events):
+    if not calendar_history["loaded"]:
+        _load_calendar_history()
+    store = calendar_history["events"]
+    for ev in events:
+        k, old = _history_key(ev), store.get(_history_key(ev))
+        if old and old.get("actual") and not ev.get("actual"):
+            ev = {**ev, "actual": old["actual"]}      # never lose a value once it was released
+        store[k] = ev
+    cutoff = (datetime.utcnow() - timedelta(days=CALENDAR_HISTORY_DAYS)).strftime("%Y-%m-%d")
+    for k in [k for k, v in store.items() if (v.get("date") or "")[:10] < cutoff]:
+        del store[k]
+    save_persistent_cache(CALENDAR_HISTORY_KEY, list(store.values()))
+
+
+def _calendar_for_scoring():
+    """History plus this week's cache (cache wins when both have the same event)."""
+    if not calendar_history["loaded"]:
+        _load_calendar_history()
+    merged = dict(calendar_history["events"])
+    for ev in economic_calendar_cache.get("data") or []:
+        merged[_history_key(ev)] = ev
+    return list(merged.values())
+
+
 @app.get("/economic/calendar")
 async def get_economic_calendar(current_user=Depends(get_current_user)):
+    return await _load_calendar()
+
+
+async def _load_calendar(force: bool = False):
 
     now = time.time()
 
-    if economic_calendar_cache["data"] and (now - economic_calendar_cache["timestamp"]) < ECONOMIC_CACHE_TTL:
+    if not force and economic_calendar_cache["data"] and (now - economic_calendar_cache["timestamp"]) < ECONOMIC_CACHE_TTL:
         print("Economic calendar cache hit")
         return economic_calendar_cache["data"]
 
@@ -2772,15 +2920,18 @@ async def get_economic_calendar(current_user=Depends(get_current_user)):
     usd_actuals = await get_cached_usd_actuals()
 
     cleaned = []
+    extra   = []      # China PMI etc. — stored for Edge Finder's metals, never shown in the public calendar
     seen    = set()
 
     for e in events:
         country = e.get("country", "")
         impact  = e.get("impact", "")
 
-        if country not in majors:
-            continue
-        if impact not in ("High", "Medium"):
+        title_l      = e.get("title", "").lower()
+        is_china_pmi = country == "CNY" and "pmi" in title_l
+        is_public    = country in majors and impact in ("High", "Medium")
+        history_only = (country in majors and impact == "Low" and _matches_scoring(title_l)) or is_china_pmi
+        if not (is_public or history_only):
             continue
 
         key = (e.get("title", ""), country, e.get("date", ""))
@@ -2801,7 +2952,7 @@ async def get_economic_calendar(current_user=Depends(get_current_user)):
                 if metric["date"][:7] == event_date[:7]:  # same year-month
                     actual_value = f"{metric['value']}{metric['unit']}"
 
-        cleaned.append({
+        item = {
             "event":    e.get("title", ""),
             "country":  country,
             "impact":   impact.lower(),
@@ -2809,13 +2960,18 @@ async def get_economic_calendar(current_user=Depends(get_current_user)):
             "forecast": e.get("forecast", "") or "",
             "previous": e.get("previous", "") or "",
             "date":     e.get("date", "")
-        })
+        }
+        (cleaned if is_public else extra).append(item)
 
     cleaned.sort(key=lambda x: x["date"])
 
     economic_calendar_cache["data"]      = cleaned
     economic_calendar_cache["timestamp"] = now
     save_persistent_cache("economic_calendar", cleaned)
+    try:
+        _merge_calendar_history(cleaned + extra)
+    except Exception as ex:
+        print(f"Calendar history save failed: {ex}", flush=True)
 
     return cleaned
 
