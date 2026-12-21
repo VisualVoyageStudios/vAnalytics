@@ -10,8 +10,11 @@ CALLBACK_URL = f"{FRONTEND_URL}/dashboard/settings.html?payment=success"
 
 # These MUST match the amounts shown on your site and the amount of the monthly
 # Plan you created in the Paystack dashboard. Override with env vars if needed.
-LIFETIME_PRICE_ZAR = float(os.getenv("LIFETIME_PRICE_ZAR", "1800.00"))
-MONTHLY_PRICE_ZAR  = float(os.getenv("MONTHLY_PRICE_ZAR",  "360.00"))
+LIFETIME_PRICE_ZAR = float(os.getenv("LIFETIME_PRICE_ZAR", "1799.99"))
+MONTHLY_PRICE_ZAR  = float(os.getenv("MONTHLY_PRICE_ZAR",  "359.99"))
+# Manual payment options (PayPal / crypto) are quoted in USD and credited by hand.
+LIFETIME_PRICE_USD = float(os.getenv("LIFETIME_PRICE_USD", "99.99"))
+MONTHLY_PRICE_USD  = float(os.getenv("MONTHLY_PRICE_USD",  "24.99"))
 
 
 def _secret_key() -> str:

@@ -1,5 +1,6 @@
 import os
 import re
+import math
 import uuid
 import httpx
 import json
@@ -70,8 +71,13 @@ from utils.paystack import (
     initialize_lifetime_payment, initialize_subscription,
     disable_subscription, refund_transaction,
     verify_paystack_signature, monthly_plan_code,
-    LIFETIME_PRICE_ZAR, MONTHLY_PRICE_ZAR
+    LIFETIME_PRICE_ZAR, MONTHLY_PRICE_ZAR, LIFETIME_PRICE_USD, MONTHLY_PRICE_USD
 )
+
+# 5 x R359.99 = R1,799.95 — four cents short of R1,799.99. Treat anything within a few cents as paid in full,
+# and never try to refund rounding dust (Paystack won't process tiny refunds).
+CONVERSION_TOLERANCE_ZAR = 0.05
+MIN_REFUND_ZAR = 1.00
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://visualvoyagestudios.github.io/vAnalytics").rstrip("/")
 
@@ -134,6 +140,10 @@ MIGRATIONS = [
     "ALTER TABLE journals ADD COLUMN created_at TIMESTAMP DEFAULT NOW()",
     "ALTER TABLE accounts ADD COLUMN platform VARCHAR DEFAULT 'mt5'",
     "ALTER TABLE accounts ADD COLUMN api_token VARCHAR",
+    "ALTER TABLE accounts ADD COLUMN external_id VARCHAR",
+    # ticket uniqueness moves from "globally" to "per account"
+    "ALTER TABLE trades DROP CONSTRAINT IF EXISTS trades_ticket_key",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_trades_account_ticket ON trades (account_id, ticket)",
     "UPDATE trades SET order_type = 'BUY' WHERE order_type = '0'",
     "UPDATE trades SET order_type = 'SELL' WHERE order_type = '1'",
     # tickets are unique per account, not globally (the old constraint let users collide)
@@ -195,10 +205,11 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
             msg = msg[len("Value error, "):]
     return JSONResponse(status_code=422, content={"detail": msg})
 
+
 CORS_ORIGINS = [
-    "https://vanalytics.visualvoyagerbsn.workers.dev",
     "https://voyageranalytics.netlify.app",
     "https://visualvoyagestudios.github.io",
+    "https://vanalytics.visualvoyagerbsn.workers.dev",
 ]
 # Local development origins are only allowed when you ask for them (DEV_CORS=1 in your .env)
 if os.getenv("DEV_CORS") == "1":
@@ -349,6 +360,29 @@ def warm_economic_calendar_cache():
         economic_calendar_cache["timestamp"] = ts
         print(f"Warmed economic calendar cache from disk ({len(data)} events)")
 
+@app.on_event("startup")
+def warm_calendar_history():
+    try:
+        _load_calendar_history()
+        print(f"Calendar history loaded ({len(calendar_history['events'])} events)", flush=True)
+    except Exception as e:
+        print(f"Calendar history load failed: {e}", flush=True)
+
+
+def _run_calendar_refresh():
+    try:
+        asyncio.run(_load_calendar(force=True))
+    except Exception as e:
+        print(f"Calendar background refresh failed: {e}", flush=True)
+
+
+cot_scheduler.add_job(
+    _run_calendar_refresh,
+    trigger=CronTrigger(hour="*/3", minute=20),   # keeps the history growing even when nobody opens the page
+    id="calendar_refresh",
+    replace_existing=True
+)
+
 # Currency Strength warm start-up
 @app.on_event("startup")
 def warm_currency_strength_cache():
@@ -398,7 +432,7 @@ async def _groq_chat(prompt: str, max_tokens: int) -> str:
                 "Content-Type":  "application/json"
             },
             json={
-                "model":      "llama-3.3-70b-versatile",
+                "model":      "llama-3.1-8b-instant",
                 "max_tokens": max_tokens,
                 "messages":   [{"role": "user", "content": prompt}]
             },
@@ -429,12 +463,41 @@ class TradeImport(BaseModel):
     @field_validator("order_type")
     @classmethod
     def _order_type(cls, v):
-        v = v.strip().upper()
-        if v not in ("BUY", "SELL"):
-            raise ValueError("order_type must be BUY or SELL")
-        return v
+        # Normalise only; rows with another type (e.g. balance deals) are skipped by
+        # _import_row_problem so one odd deal doesn't reject the whole sync.
+        return v.strip().upper()
 
 MAX_IMPORT_BATCH = 5000
+MAX_ACCOUNTS_PER_USER = 25
+
+
+def _utc_naive(ts: int) -> datetime:
+    """Epoch seconds -> naive UTC datetime, independent of the server's time zone."""
+    return datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None)
+
+
+def _import_row_problem(t: "TradeImport") -> Optional[str]:
+    """Why a single imported row can't be trusted (None = fine). Bad rows are skipped
+    so one odd deal doesn't sink a whole sync."""
+    if not t.ticket or len(t.ticket) > 64:
+        return "bad ticket"
+    if not t.symbol or len(t.symbol) > 32:
+        return "bad symbol"
+    if (t.order_type or "").upper() not in ("BUY", "SELL"):
+        return "bad order type"
+    nums = [t.lot_size, t.open_price, t.close_price, t.profit]
+    if t.stop_loss is not None:
+        nums.append(t.stop_loss)
+    if t.take_profit is not None:
+        nums.append(t.take_profit)
+    if not all(math.isfinite(n) for n in nums):
+        return "non-finite number"
+    if t.lot_size <= 0:
+        return "bad lot size"
+    # between 2000-01-01 and tomorrow
+    if t.time < 946684800 or t.time > time.time() + 86400:
+        return "implausible time"
+    return None
 
 # ── Currency strength snapshot history (Postgres-backed) ─────────────
 # NOTE: these constants must stay at module scope, defined before any
@@ -959,14 +1022,16 @@ async def _handle_charge_success(db: Session, data: dict):
     user.is_premium        = True
     user.subscription_type = "monthly"
 
-    if user.total_paid + 0.005 >= LIFETIME_PRICE_ZAR:
-        overage = round(user.total_paid - LIFETIME_PRICE_ZAR, 2)
+    if user.total_paid + CONVERSION_TOLERANCE_ZAR >= LIFETIME_PRICE_ZAR:
+        overage = max(0.0, round(user.total_paid - LIFETIME_PRICE_ZAR, 2))
         user.subscription_type = "lifetime"
         user.total_paid        = LIFETIME_PRICE_ZAR
         db.commit()  # save the upgrade FIRST so a failed API call can't undo it
         await _safe_disable_subscription(user)
-        if overage > 0:
+        if overage >= MIN_REFUND_ZAR:
             await _safe_refund(reference, min(overage, amount_zar), "paid past the lifetime price")
+        else:
+            overage = 0.0
         return {"status": "processed", "action": "converted_to_lifetime", "refunded": overage}
 
     db.commit()
@@ -1140,7 +1205,8 @@ def get_trades(
         filter_ids = [account_id]
     else:
         filter_ids = all_account_ids
-    return db.query(Trade).filter(Trade.account_id.in_(filter_ids)).all()
+    return (db.query(Trade).filter(Trade.account_id.in_(filter_ids))
+            .order_by(Trade.created_at.asc(), Trade.id.asc()).all())
 
 
 
@@ -1188,38 +1254,121 @@ def _commit_new_trades(db: Session, new_trades: list) -> int:
     return stored
 
 
+def _resolve_import_account(db: Session, user_id: str, login: Optional[str],
+                            server: Optional[str], broker: Optional[str]) -> Account:
+    """Pick (or create) the Voyager account an MT5 import belongs to.
+    With a broker login: match it, else adopt the user's single unlinked MT5 account,
+    else create a new one. Without a login (older Sync Agent): the user's first MT5
+    account — never a Deriv/MT4/cTrader one."""
+    mine = db.query(Account).filter(Account.user_id == user_id)
+
+    if not login:
+        account = (mine.filter(Account.platform.in_(["mt5", None]))
+                       .order_by(Account.created_at.asc()).first())
+        if not account:
+            raise HTTPException(status_code=404,
+                                detail="No MT5 account linked — add one on the Accounts page, or update your Sync Agent.")
+        return account
+
+    q = mine.filter(Account.platform == "mt5", Account.external_id == login)
+    if server:
+        q = q.filter(Account.server == server)
+    account = q.first()
+    if account:
+        return account
+
+    # A manually-created, not-yet-linked MT5 account? Adopt it — but only when it's
+    # unambiguous (exactly one), otherwise we could attach trades to the wrong account.
+    unlinked = (mine.filter(Account.platform.in_(["mt5", None]), Account.external_id.is_(None))
+                    .order_by(Account.created_at.asc()).limit(2).all())
+    if len(unlinked) == 1:
+        account = unlinked[0]
+        account.external_id = login
+        account.server      = server or account.server or ""
+        if broker:
+            account.broker = broker[:100]
+        db.flush()
+        return account
+
+    if mine.count() >= MAX_ACCOUNTS_PER_USER:
+        raise HTTPException(status_code=400, detail="Account limit reached — delete an unused account first.")
+    account = Account(
+        id=str(uuid4()), user_id=user_id,
+        broker=(broker or "MetaTrader 5")[:100],
+        account_number=login[:64], server=(server or "")[:100],
+        investor_password="", platform="mt5", external_id=login[:64]
+    )
+    db.add(account)
+    db.flush()
+    return account
+
+
 @app.post("/trades/import")
 @limiter.limit("30/minute")
-def import_trades(request: Request, trades: List[TradeImport], current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+def import_trades(
+    request: Request,
+    trades: List[TradeImport],
+    login:  Optional[str] = Query(None, max_length=64),
+    server: Optional[str] = Query(None, max_length=100),
+    broker: Optional[str] = Query(None, max_length=100),
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     if len(trades) > MAX_IMPORT_BATCH:
         raise HTTPException(status_code=413, detail=f"Too many trades in one request (max {MAX_IMPORT_BATCH})")
-    user_accounts = db.query(Account).filter(Account.user_id == current_user["user_id"]).all()
-    if not user_accounts:
-        raise HTTPException(status_code=404, detail="No account linked")
-    account_id = user_accounts[0].id
-    seen = _existing_tickets(db, account_id)
-    new_trades = []
+
+    account = _resolve_import_account(db, current_user["user_id"], login, server, broker)
+
+    # Validate each row; keep the first copy of any repeated ticket
+    valid, seen, skipped = [], set(), 0
     for t in trades:
-        if t.ticket in seen:
+        if _import_row_problem(t) or t.ticket in seen:
+            skipped += 1
             continue
         seen.add(t.ticket)
-        trade = Trade(
-            id=str(uuid.uuid4()),
-            account_id=account_id,
-            symbol=t.symbol,
-            order_type=t.order_type,
-            lot_size=t.lot_size,
-            open_price=t.open_price,
-            close_price=t.close_price,
-            profit=t.profit,
-            ticket=t.ticket,
-            stop_loss=t.stop_loss,
-            take_profit=t.take_profit,
-            created_at=datetime.fromtimestamp(t.time)
-        )
-        new_trades.append(trade)
-    imported = _commit_new_trades(db, new_trades)
-    return {"status": "success", "imported": imported, "skipped": len(trades) - imported}
+        valid.append(t)
+
+    # One query per 500 tickets instead of one per trade
+    existing = {}
+    tickets = [t.ticket for t in valid]
+    for i in range(0, len(tickets), 500):
+        for tr in db.query(Trade).filter(Trade.account_id == account.id,
+                                         Trade.ticket.in_(tickets[i:i + 500])):
+            existing[tr.ticket] = tr
+
+    imported = updated = 0
+    for t in valid:
+        values = {
+            "symbol":      t.symbol,
+            "order_type":  t.order_type.upper(),
+            "lot_size":    t.lot_size,
+            "open_price":  t.open_price,
+            "close_price": t.close_price,
+            "profit":      round(t.profit, 2),
+            "stop_loss":   t.stop_loss,
+            "take_profit": t.take_profit,
+            "created_at":  _utc_naive(t.time),
+        }
+        trade = existing.get(t.ticket)
+        if trade is None:
+            db.add(Trade(id=str(uuid.uuid4()), account_id=account.id, ticket=t.ticket, **values))
+            imported += 1
+        else:
+            # Re-syncing REPAIRS rows imported earlier (e.g. by the old agent that flipped
+            # BUY/SELL and ignored commission) instead of silently skipping them.
+            changed = False
+            for field, new in values.items():
+                old = getattr(trade, field)
+                same = (abs(old - new) < 1e-9) if isinstance(new, float) and isinstance(old, float) else old == new
+                if not same:
+                    setattr(trade, field, new)
+                    changed = True
+            if changed:
+                updated += 1
+
+    account.last_sync = datetime.utcnow()
+    db.commit()
+    return {"status": "success", "imported": imported, "updated": updated, "skipped": skipped}
 
 # ─────────────────────────────────────────
 #  TRADE IDEAS
@@ -1551,7 +1700,7 @@ def get_analytics(
 ):
     all_account_ids = [a.id for a in db.query(Account).filter(Account.user_id == current_user["user_id"]).all()]
     filter_ids = [account_id] if account_id and account_id in all_account_ids else all_account_ids
-    trades = db.query(Trade).filter(Trade.account_id.in_(filter_ids)).all()
+    trades = db.query(Trade).filter(Trade.account_id.in_(filter_ids)).order_by(Trade.created_at.asc(), Trade.id.asc()).all()
 
     if not trades:
         return {
@@ -1663,7 +1812,7 @@ def get_monthly_performance(
             "trades":   data["trades"],
             "win_rate": round((data["wins"] / data["trades"]) * 100, 1)
         }
-        for month, data in monthly_data.items()
+        for month, data in sorted(monthly_data.items())
     ]
 
 
@@ -1793,8 +1942,9 @@ def get_risk_reward(
                 planned_ratios.append(entry["planned_rr"])
 
         if t.stop_loss is not None:
-            risk     = abs(t.open_price - t.stop_loss)
-            realized = abs(t.close_price - t.open_price)
+            risk      = abs(t.open_price - t.stop_loss)
+            direction = 1 if (t.order_type or "").upper() == "BUY" else -1
+            realized  = (t.close_price - t.open_price) * direction   # negative when the trade lost
             if risk > 0:
                 entry["realized_rr"] = round(realized / risk, 2)
 
@@ -2024,6 +2174,8 @@ def public_pricing():
     return {
         "lifetime_zar": LIFETIME_PRICE_ZAR,
         "monthly_zar":  MONTHLY_PRICE_ZAR,
+        "lifetime_usd": LIFETIME_PRICE_USD,   # manual PayPal / crypto price
+        "monthly_usd":  MONTHLY_PRICE_USD,
     }
 
 
@@ -2182,25 +2334,32 @@ async def _compute_currency_strength(db: Session):
 
 
 
+_cs_state = {"last_compute": 0.0}
+_NEUTRAL_STRENGTH = [{"code": c, "score": 0, "raw": 0, "trend": "neutral"}
+                     for c in ["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "NZD", "CHF", "ZAR"]]
+
 @app.get("/currency/strength")
 async def get_currency_strength(current_user=Depends(require_tier("monthly")), db: Session = Depends(get_db)):
+    # The scheduler refreshes this every 4 hours. Serving it is a pure read — it used to
+    # call an external API AND insert a snapshot row on every page view / Refresh click.
+    cached = currency_strength_last_good["data"]
+    if cached:
+        return cached
+
+    # Cold start only: compute at most once per 10 minutes
+    if time.time() - _cs_state["last_compute"] < 600:
+        return _NEUTRAL_STRENGTH
+    _cs_state["last_compute"] = time.time()
     try:
         result = await _compute_currency_strength(db)
-
-        if result is None:
-            if currency_strength_last_good["data"]:
-                return currency_strength_last_good["data"]
-            return [{"code": c, "score": 0, "raw": 0, "trend": "neutral"} for c in ["USD","EUR","GBP","JPY","AUD","CAD","NZD","CHF","ZAR"]]
-
-        currency_strength_last_good["data"] = result
-        save_persistent_cache("currency_strength", result)
-        return result
-
+        if result:
+            currency_strength_last_good["data"] = result
+            save_persistent_cache("currency_strength", result)
+            return result
+        return _NEUTRAL_STRENGTH      # first snapshot stored; scores need ~24h of history
     except Exception as e:
         print(f"Currency strength error: {str(e)}")
-        if currency_strength_last_good["data"]:
-            return currency_strength_last_good["data"]
-        raise HTTPException(status_code=500, detail="Could not load currency strength")
+        return _NEUTRAL_STRENGTH
 
 
 # ─────────────────────────────────────────
@@ -2209,6 +2368,110 @@ async def get_currency_strength(current_user=Depends(require_tier("monthly")), d
 
 scorecard_cache = {}
 SCORECARD_CACHE_TTL = 3600  # 1 hour
+
+
+# One row per indicator. ForexFactory names the same release differently per country
+# ("ISM Manufacturing PMI", "German Flash Manufacturing PMI", "Ivey PMI"…), so each row has several keywords.
+#  (key, section, label, keywords, exclude, prefer, invert, only_for)   invert: lower number = better
+SCORECARD_INDICATORS = [
+    ("gdp",      "growth",    "GDP Growth",          ["GDP"], ["price index", "deflator"], None, False, None),
+    ("mfg",      "growth",    "Manufacturing PMI",   ["Manufacturing PMI", "ISM Manufacturing", "Ivey PMI", "Manufacturing Index"], [], None, False, None),
+    ("svc",      "growth",    "Services PMI",        ["Services PMI", "ISM Services", "ISM Non-Manufacturing", "Non-Manufacturing"], [], None, False, None),
+    ("retail",   "growth",    "Retail Sales",        ["Retail Sales"], [], None, False, None),
+    ("conf",     "growth",    "Confidence / Sentiment", ["Consumer Confidence", "Consumer Sentiment", "Consumer Climate",
+                                                        "Business Confidence", "Business Climate", "ZEW", "Ifo", "Economic Sentiment"], [], None, False, None),
+    ("cpi",      "inflation", "CPI",                 ["CPI", "Consumer Price Index"], [], "y/y", False, None),
+    ("ppi",      "inflation", "PPI",                 ["PPI", "Producer Price"], [], None, False, None),
+    ("pce",      "inflation", "PCE",                 ["PCE"], [], None, False, {"USD"}),
+    ("emp",      "jobs",      "Employment",          ["Employment Change", "Non-Farm Payroll", "NFP"], ["adp", "unemployment", "claimant"], None, False, None),
+    ("unemp",    "jobs",      "Unemployment",        ["Unemployment Rate", "Unemployment Change"], [], None, True, None),
+    ("claims",   "jobs",      "Jobless Claims",      ["Jobless Claims", "Unemployment Claims"], [], None, True, {"USD"}),
+    ("claimant", "jobs",      "Claimant Count",      ["Claimant Count"], [], None, True, {"GBP"}),
+    ("adp",      "jobs",      "ADP Employment",      ["ADP"], [], None, False, {"USD"}),
+    ("wages",    "jobs",      "Wage Growth",         ["Average Earnings", "Wage Price", "Average Hourly Earnings"], [], None, False, None),
+]
+_SCORING_KEYWORDS = sorted({k.lower() for row in SCORECARD_INDICATORS for k in row[3]} | {"pmi"})
+
+
+def _matches_scoring(title_lower: str) -> bool:
+    """True if a (low-impact) event is one the scorecard could use — those get stored in the history
+    even though they are not shown on the public calendar."""
+    return any(k in title_lower for k in _SCORING_KEYWORDS)
+
+
+def _find_event(events, keywords, country, exclude=(), prefer=None):
+    """Latest *released* event for a country whose title matches a keyword.
+    exclude: title fragments to skip (e.g. 'adp' when we want the official jobs number)
+    prefer:  fragment to favour among releases from the same month (e.g. 'y/y' for CPI)
+    Surprise is measured against the forecast; if there is none, against the previous release
+    (basis='previous') so releases without a published forecast still count."""
+    hits = []
+    for ev in events:
+        if ev.get("country") != country:
+            continue
+        title = (ev.get("event") or "").lower()
+        if not any(k.lower() in title for k in keywords):
+            continue
+        if any(x.lower() in title for x in exclude):
+            continue
+        actual = (ev.get("actual") or "").strip()
+        if not actual or actual == "—":
+            continue
+        hits.append(ev)
+    if not hits:
+        return {"actual": "—", "forecast": "—", "surprise": None}
+    hits.sort(key=lambda e: e.get("date", ""), reverse=True)
+    pick = hits[0]
+    if prefer:
+        pick = next((e for e in hits
+                     if prefer.lower() in (e.get("event") or "").lower()
+                     and e.get("date", "")[:7] == hits[0].get("date", "")[:7]), hits[0])
+
+    def diff(a, b):
+        x, y = _parse_cal_value(a), _parse_cal_value(b)
+        return None if x is None or y is None else round(x - y, 2)
+
+    surprise, basis = diff(pick["actual"], pick.get("forecast")), "forecast"
+    if surprise is None:
+        surprise = diff(pick["actual"], pick.get("previous"))
+        basis = "previous" if surprise is not None else None
+    return {
+        "actual":   pick["actual"],
+        "forecast": pick.get("forecast") or "—",
+        "previous": pick.get("previous") or "—",
+        "surprise": surprise,
+        "basis":    basis,
+        "event":    pick.get("event", ""),
+        "date":     (pick.get("date") or "")[:10],
+    }
+
+
+@app.get("/fundamentals/debug")
+async def debug_scorecard(asset: str = Query("USD"), admin=Depends(require_admin)):
+    """Admin only. Shows which calendar event each Edge Finder row matched, and every event title we
+    have seen for that country — use it to spot names the keywords don't cover yet."""
+    events = _calendar_for_scoring()
+    rows = []
+    for key, section, label, kws, excl, prefer, invert, only in SCORECARD_INDICATORS:
+        if only and asset not in only:
+            continue
+        ev = _find_event(events, kws, asset, excl, prefer)
+        rows.append({"indicator": label, "section": section, "matched": ev.get("event"),
+                     "actual": ev["actual"], "date": ev.get("date"), "basis": ev.get("basis")})
+    titles = {}
+    for e in events:
+        if e.get("country") == asset:
+            t = titles.setdefault(e.get("event", ""), {"seen": 0, "released": 0, "latest": ""})
+            t["seen"] += 1
+            t["released"] += 1 if (e.get("actual") or "").strip() else 0
+            t["latest"] = max(t["latest"], (e.get("date") or "")[:10])
+    return {
+        "asset": asset,
+        "history_events": len(calendar_history["events"]),
+        "newest_event": max((v.get("date", "") for v in calendar_history["events"].values()), default=None),
+        "indicators": rows,
+        "titles_seen": dict(sorted(titles.items())),
+    }
 
 
 @app.get("/fundamentals/scorecard")
@@ -2229,33 +2492,19 @@ async def get_scorecard(
 
     # ── Pull economic calendar events ────────────────────────────────
     # Reuse existing calendar cache if warm
-    cal_events = economic_calendar_cache.get("data") or []
+    cal_events = _calendar_for_scoring()
 
-    def find_event(keywords: list, country: str):
-        """Find most recent released event matching keywords for a country."""
-        for ev in sorted(cal_events, key=lambda e: e.get("date",""), reverse=True):
-            if ev.get("country") != country:
-                continue
-            title = ev.get("event","").lower()
-            if any(k.lower() in title for k in keywords):
-                actual   = ev.get("actual","")
-                forecast = ev.get("forecast","")
-                if actual and actual not in ("", "—"):
-                    return {
-                        "actual":   actual,
-                        "forecast": forecast,
-                        "surprise": _calc_surprise(actual, forecast)
-                    }
-        return {"actual": "—", "forecast": "—", "surprise": None}
+    def find_event(keywords: list, country: str, exclude=(), prefer=None):
+        return _find_event(cal_events, keywords, country, exclude, prefer)
 
     def _calc_surprise(actual_str, forecast_str):
-        try:
-            a = float(str(actual_str).replace("%","").replace("K","000").replace("M","000000").replace("k","000").strip())
-            f = float(str(forecast_str).replace("%","").replace("K","000").replace("M","000000").replace("k","000").strip())
-            diff = round(a - f, 2)
-            return diff
-        except Exception:
+        # Same units as the release ("150K" vs "140K" -> +10). The old version turned
+        # "1.5M" into 1.5000000 and "K" into 000, producing nonsense like +10000.
+        a = _parse_cal_value(actual_str)
+        f = _parse_cal_value(forecast_str)
+        if a is None or f is None:
             return None
+        return round(a - f, 2)
 
     def bias_from_surprise(surprise, invert=False):
         """Convert a surprise value to bullish/bearish/neutral."""
@@ -2277,112 +2526,57 @@ async def get_scorecard(
     else:
         country = asset  # calendar uses currency code as country
 
-        # Growth bias
-        gdp_ev  = find_event(["GDP"], country)
-        mfg_ev  = find_event(["Manufacturing PMI", "ISM Manufacturing"], country)
-        svc_ev  = find_event(["Services PMI", "ISM Services", "ISM Non-Manufacturing"], country)
-        ret_ev  = find_event(["Retail Sales"], country)
-        conf_ev = find_event(["Consumer Confidence", "Consumer Sentiment"], country)
+        built = {"growth": [], "inflation": [], "jobs": []}
+        for key, section, label, kws, excl, prefer, invert, only in SCORECARD_INDICATORS:
+            if only and country not in only:          # e.g. ADP / jobless claims / PCE are US-only
+                continue
+            ev = find_event(kws, country, exclude=excl, prefer=prefer)
+            built[section].append({"label": label, "data": ev, "bias": bias_from_surprise(ev["surprise"], invert=invert)})
+        growth_items, inflation_items, jobs_items = built["growth"], built["inflation"], built["jobs"]
 
-        growth_items = [
-            {"label": "GDP Growth",         "data": gdp_ev,  "bias": bias_from_surprise(gdp_ev["surprise"])},
-            {"label": "Manufacturing PMI",   "data": mfg_ev,  "bias": bias_from_surprise(mfg_ev["surprise"])},
-            {"label": "Services PMI",        "data": svc_ev,  "bias": bias_from_surprise(svc_ev["surprise"])},
-            {"label": "Retail Sales MoM",    "data": ret_ev,  "bias": bias_from_surprise(ret_ev["surprise"])},
-            {"label": "Consumer Confidence", "data": conf_ev, "bias": bias_from_surprise(conf_ev["surprise"])},
-        ]
-        growth_score = _section_score(growth_items)
+        growth    = _section_summary(growth_items)
+        inflation = _section_summary(inflation_items)
+        jobs      = _section_summary(jobs_items)
+        cot_data  = await _get_cot_bias(asset)
+        macro     = await _get_macro_score(asset)          # None when unavailable
+        macro_norm = max(-1.0, min(1.0, macro / 2)) if macro is not None else 0.0
 
-        # Inflation bias
-        cpi_ev = find_event(["CPI", "Consumer Price Index"], country)
-        ppi_ev = find_event(["PPI", "Producer Price"], country)
-        pce_ev = find_event(["PCE"], country)
-
-        inflation_items = [
-            {"label": "CPI YoY",  "data": cpi_ev, "bias": bias_from_surprise(cpi_ev["surprise"])},
-            {"label": "PPI YoY",  "data": ppi_ev, "bias": bias_from_surprise(ppi_ev["surprise"])},
-            {"label": "PCE YoY",  "data": pce_ev, "bias": bias_from_surprise(pce_ev["surprise"])},
-        ]
-        inflation_score = _section_score(inflation_items)
-
-        # Jobs bias
-        nfp_ev    = find_event(["Non-Farm Payroll", "Employment Change", "NFP"], country)
-        unemp_ev  = find_event(["Unemployment Rate"], country)
-        claims_ev = find_event(["Jobless Claims", "Unemployment Claims"], country)
-        adp_ev    = find_event(["ADP"], country)
-
-        jobs_items = [
-            {"label": "Employment",      "data": nfp_ev,   "bias": bias_from_surprise(nfp_ev["surprise"])},
-            {"label": "Unemployment %",  "data": unemp_ev, "bias": bias_from_surprise(unemp_ev["surprise"], invert=True)},
-            {"label": "Jobless Claims",  "data": claims_ev,"bias": bias_from_surprise(claims_ev["surprise"], invert=True)},
-            {"label": "ADP Employment",  "data": adp_ev,   "bias": bias_from_surprise(adp_ev["surprise"])},
-        ]
-        jobs_score = _section_score(jobs_items)
-
-        # COT bias (from DB if available)
-        cot_data = await _get_cot_bias(asset)
-
-        # Macro score from existing matrix
-        macro_score = await _get_macro_score(asset)
-
-        # Composite score
-        weights = {
-            "growth":    0.30,
-            "inflation": 0.25,
-            "jobs":      0.25,
-            "cot":       0.20,
-        }
-
-        composite = round(
-            growth_score    * weights["growth"]    +
-            inflation_score * weights["inflation"] +
-            jobs_score      * weights["jobs"]      +
-            (cot_data.get("score", 0) or 0) * weights["cot"],
-            2
-        )
-
-        # Overall bias label
-        overall_bias = (
-            "Very Bullish"  if composite >= 0.6  else
-            "Bullish"       if composite >= 0.2  else
-            "Very Bearish"  if composite <= -0.6 else
-            "Bearish"       if composite <= -0.2 else
-            "Neutral"
-        )
+        composite, coverage = _combine_scores([
+            (growth["score"],    0.25, growth["scored"]),
+            (inflation["score"], 0.20, inflation["scored"]),
+            (jobs["score"],      0.20, jobs["scored"]),
+            (cot_data["score"],  0.15, cot_data["has_data"]),
+            (macro_norm,         0.20, macro is not None),
+        ])
 
         result = {
-            "asset":        asset,
-            "composite":    composite,
-            "overall_bias": overall_bias,
-            "macro_score":  macro_score,
+            "asset":           asset,
+            "composite":       composite,
+            "overall_bias":    _overall_bias(composite, coverage),
+            "coverage":        coverage,
+            "macro_score":     macro,
+            "calendar_events": len(cal_events),
+            "updated_at":      datetime.utcnow().isoformat(),
             "sections": {
-                "growth": {
-                    "bias":  _section_bias(growth_score),
-                    "score": growth_score,
-                    "items": growth_items
-                },
-                "inflation": {
-                    "bias":  _section_bias(inflation_score),
-                    "score": inflation_score,
-                    "items": inflation_items
-                },
-                "jobs": {
-                    "bias":  _section_bias(jobs_score),
-                    "score": jobs_score,
-                    "items": jobs_items
-                },
-                "cot": cot_data
+                "growth": growth, "inflation": inflation, "jobs": jobs, "cot": cot_data
             }
         }
 
-    scorecard_cache[cachekey] = {"data": result, "timestamp": now}
+    if cal_events:   # a cold calendar cache gives an all-neutral card — don't keep it for an hour
+        scorecard_cache[cachekey] = {"data": result, "timestamp": now}
     return result
+
+
+def _scored(i) -> bool:
+    """An item only counts toward a score if it was released AND we can judge it:
+    either it has a forecast to beat/miss, or it carries its own bias (e.g. the USD rate)."""
+    return i["data"]["actual"] != "—" and (i["data"].get("surprise") is not None or i["bias"] != "neutral")
 
 
 def _section_score(items: list) -> float:
     """Convert list of bias items to a score between -1 and +1."""
     mapping = {"bullish": 1, "neutral": 0, "bearish": -1}
-    scores  = [mapping.get(i["bias"], 0) for i in items if i["data"]["actual"] != "—"]
+    scores  = [mapping.get(i["bias"], 0) for i in items if _scored(i)]
     return round(sum(scores) / len(scores), 2) if scores else 0.0
 
 
@@ -2394,9 +2588,40 @@ def _section_bias(score: float) -> str:
     return "Neutral"
 
 
+def _section_summary(items: list) -> dict:
+    score  = _section_score(items)
+    scored = any(_scored(i) for i in items)
+    return {
+        "bias":     _section_bias(score) if scored else "No Data",
+        "score":    score,
+        "scored":   scored,                                          # counts toward the composite
+        "has_data": any(i["data"]["actual"] != "—" for i in items),  # something was released
+        "items":    items,
+    }
+
+
+def _combine_scores(parts):
+    """parts: [(score -1..1, weight, available)]. Averages only what we actually have,
+    so missing inputs no longer drag every asset toward 'Neutral'.
+    Returns (composite, coverage) where coverage is the share of total weight that had data."""
+    total  = sum(w for _, w, _ in parts)
+    usable = sum(w for _, w, ok in parts if ok)
+    if not usable:
+        return 0.0, 0.0
+    return round(sum(sc * w for sc, w, ok in parts if ok) / usable, 2), round(usable / total, 2)
+
+
+def _overall_bias(composite: float, coverage: float) -> str:
+    if not coverage:
+        return "No Data"
+    return ("Very Bullish" if composite >= 0.6 else "Bullish" if composite >= 0.2 else
+            "Very Bearish" if composite <= -0.6 else "Bearish" if composite <= -0.2 else "Neutral")
+
+
 # COT DATA
 async def _get_cot_bias(currency: str) -> dict:
-    """Pull latest COT positioning from DB."""
+    """Latest COT positioning for an asset. Score = share of large-spec positions that are net long
+    (-1 all short … +1 all long) — independent of how big the contract's open interest is."""
     db = SessionLocal()
     try:
         rows = (
@@ -2407,47 +2632,46 @@ async def _get_cot_bias(currency: str) -> dict:
             .all()
         )
         if not rows:
-            return {"has_data": False, "score": 0}
+            return {"has_data": False, "score": 0, "bias": "No Data"}
 
         current  = rows[0]
         previous = rows[1] if len(rows) > 1 else None
 
         net      = current.net_position
         oi       = current.open_interest or 1
+        gross    = (current.large_spec_long or 0) + (current.large_spec_short or 0)
         long_pct = round((current.large_spec_long  / oi) * 100, 1)
         short_pct= round((current.large_spec_short / oi) * 100, 1)
         change   = round(net - previous.net_position, 0) if previous else 0
-
-        # Score: positive net = bullish, scaled to -1..+1
-        score = max(-1, min(1, net / max(oi * 0.1, 1)))
+        score    = round(max(-1, min(1, net / gross)), 2) if gross else 0
 
         return {
-            "has_data":    True,
-            "net_position":net,
-            "long_pct":    long_pct,
-            "short_pct":   short_pct,
-            "change":      change,
-            "bias":        "bullish" if net > 0 else "bearish" if net < 0 else "neutral",
-            "score":       round(score, 2)
+            "has_data":     True,
+            "net_position": net,
+            "long_pct":     long_pct,
+            "short_pct":    short_pct,
+            "change":       change,
+            "bias":         _section_bias(score),
+            "score":        score,
+            "report_date":  current.report_date.isoformat(),
         }
     except Exception as e:
         print(f"COT bias error: {e}")
-        return {"has_data": False, "score": 0}
+        return {"has_data": False, "score": 0, "bias": "No Data"}
     finally:
         db.close()
 
 
-async def _get_macro_score(currency: str) -> float:
-    """Pull overall macro score from existing macro matrix cache."""
+async def _get_macro_score(currency: str):
+    """Overall macro score (-2..+2) from the Macro Matrix, or None if it can't be had quickly."""
     try:
         matrix = macro_matrix_cache.get("data")
         if not matrix:
-            # don't re-trigger full matrix build — just return 0 if not cached
-            return 0
+            matrix = await asyncio.wait_for(_compute_macro_matrix(), timeout=20)
         row = next((r for r in matrix["rows"] if r["currency"] == currency), None)
-        return row["overall_score"] if row else 0
+        return row["overall_score"] if row else None
     except Exception:
-        return 0
+        return None
 
 
 async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, bias_from_surprise) -> dict:
@@ -2466,10 +2690,12 @@ async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, 
     }
 
     # safe cache access — don't crash if matrix hasn't been fetched yet
-    matrix_data = macro_matrix_cache.get("data") or {}
-    usd_rates   = matrix_data.get("rows", [])
-    usd_row     = next((r for r in usd_rates if r["currency"] == "USD"), {})
-    usd_rate    = usd_row.get("rate") or 0
+    # (old code read the Macro Matrix cache — which is empty after a restart — so the rate silently became 0
+    #  and every metal got a fake "bullish: rates are low" reading)
+    try:
+        usd_rate = ((await fetch_policy_rates()).get("USD") or {}).get("rate") or 0
+    except Exception:
+        usd_rate = 0
 
     usd_cpi  = find_event(["CPI", "Consumer Price Index"], "USD")
     usd_nfp  = find_event(["Non-Farm Payroll", "NFP", "Employment Change"], "USD")
@@ -2478,7 +2704,7 @@ async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, 
 
     cpi_surprise = usd_cpi.get("surprise")
     cpi_bias     = "bullish" if (cpi_surprise or 0) > 0 else "bearish" if (cpi_surprise or 0) < 0 else "neutral"
-    rate_bias    = "bearish" if usd_rate >= 4 else "neutral" if usd_rate >= 2 else "bullish"
+    rate_bias    = "neutral" if not usd_rate else "bearish" if usd_rate >= 4 else "neutral" if usd_rate >= 2 else "bullish"
     nfp_surprise = usd_nfp.get("surprise")
     nfp_bias     = "bearish" if (nfp_surprise or 0) > 0 else "bullish" if (nfp_surprise or 0) < 0 else "neutral"
     pmi_bias     = bias_from_surprise(china_pmi.get("surprise"))
@@ -2513,21 +2739,30 @@ async def _build_metal_scorecard(asset, cal_events, find_event, _calc_surprise, 
             {"label": "NFP (construction demand)",      "data": usd_nfp,   "bias": nfp_bias},
         ]
 
-    score        = _section_score(items)
-    overall_bias = _section_bias(score)
+    drivers      = _section_summary(items)
+    cot          = await _get_cot_bias(asset)
+    composite, coverage = _combine_scores([
+        (drivers["score"], 0.70, drivers["scored"]),
+        (cot["score"],     0.30, cot["has_data"]),
+    ])
+    cpi_sec = _section_summary([{"label": "CPI", "data": usd_cpi, "bias": cpi_bias}])
+    nfp_sec = _section_summary([{"label": "NFP", "data": usd_nfp, "bias": nfp_bias}])
 
     return {
-        "asset":        asset,
-        "name":         METAL_NAMES.get(asset, asset),
-        "composite":    score,
-        "overall_bias": overall_bias,
-        "drivers":      METAL_DRIVERS.get(asset, []),
-        "macro_score":  score,
+        "asset":           asset,
+        "name":            METAL_NAMES.get(asset, asset),
+        "composite":       composite,
+        "overall_bias":    _overall_bias(composite, coverage),
+        "coverage":        coverage,
+        "drivers":         METAL_DRIVERS.get(asset, []),
+        "macro_score":     None,
+        "calendar_events": len(cal_events),
+        "updated_at":      datetime.utcnow().isoformat(),
         "sections": {
-            "growth":    {"bias": overall_bias, "score": score, "items": items},
-            "inflation": {"bias": cpi_bias,     "score": round((1 if cpi_bias=="bullish" else -1 if cpi_bias=="bearish" else 0), 2), "items": [{"label":"CPI","data":usd_cpi,"bias":cpi_bias}]},
-            "jobs":      {"bias": nfp_bias,     "score": round((1 if nfp_bias=="bullish" else -1 if nfp_bias=="bearish" else 0), 2), "items": [{"label":"NFP","data":usd_nfp,"bias":nfp_bias}]},
-            "cot":       {"has_data": False, "score": 0}
+            "growth":    drivers,
+            "inflation": cpi_sec,
+            "jobs":      nfp_sec,
+            "cot":       cot,
         }
     }
 
@@ -2548,6 +2783,9 @@ def _parse_cal_value(raw):
         return None
 
 
+_INVERTED_EVENTS = re.compile(r"unemployment|jobless|claims", re.I)
+
+
 def _calendar_scores(events, countries):
     """Per-country surprise score from released events (same maths the heatmap page uses)."""
     sums   = {c: 0.0 for c in countries}
@@ -2565,6 +2803,8 @@ def _calendar_scores(events, countries):
         weight  = 2 if ev.get("impact") == "high" else 1
         base    = abs(forecast) or 1
         dev     = ((actual - forecast) / base) * 100
+        if _INVERTED_EVENTS.search(ev.get("event") or ""):
+            dev = -dev
         clamped = max(-10, min(10, dev))
 
         sums[country]   += clamped * weight
@@ -2757,12 +2997,62 @@ async def _fetch_calendar_once(client, url, headers):
     return data, None
 
 
+# ── Released-event history ───────────────────────────────────────────
+# The free calendar feed only ever contains the current week, so on most days
+# half the indicators Edge Finder needs (GDP, PMI, PPI, ADP…) simply aren't in it.
+# Keep every event we have ever seen for ~5 months so "latest release" lookups work.
+CALENDAR_HISTORY_KEY  = "calendar_history"
+CALENDAR_HISTORY_DAYS = 150
+calendar_history = {"events": {}, "loaded": False}
+
+
+def _history_key(ev):
+    return f"{ev.get('event','')}|{ev.get('country','')}|{ev.get('date','')}"
+
+
+def _load_calendar_history():
+    data, _ = load_persistent_cache(CALENDAR_HISTORY_KEY)
+    if isinstance(data, list):
+        for ev in data:
+            calendar_history["events"][_history_key(ev)] = ev
+    calendar_history["loaded"] = True
+
+
+def _merge_calendar_history(events):
+    if not calendar_history["loaded"]:
+        _load_calendar_history()
+    store = calendar_history["events"]
+    for ev in events:
+        k, old = _history_key(ev), store.get(_history_key(ev))
+        if old and old.get("actual") and not ev.get("actual"):
+            ev = {**ev, "actual": old["actual"]}      # never lose a value once it was released
+        store[k] = ev
+    cutoff = (datetime.utcnow() - timedelta(days=CALENDAR_HISTORY_DAYS)).strftime("%Y-%m-%d")
+    for k in [k for k, v in store.items() if (v.get("date") or "")[:10] < cutoff]:
+        del store[k]
+    save_persistent_cache(CALENDAR_HISTORY_KEY, list(store.values()))
+
+
+def _calendar_for_scoring():
+    """History plus this week's cache (cache wins when both have the same event)."""
+    if not calendar_history["loaded"]:
+        _load_calendar_history()
+    merged = dict(calendar_history["events"])
+    for ev in economic_calendar_cache.get("data") or []:
+        merged[_history_key(ev)] = ev
+    return list(merged.values())
+
+
 @app.get("/economic/calendar")
 async def get_economic_calendar(current_user=Depends(get_current_user)):
+    return await _load_calendar()
+
+
+async def _load_calendar(force: bool = False):
 
     now = time.time()
 
-    if economic_calendar_cache["data"] and (now - economic_calendar_cache["timestamp"]) < ECONOMIC_CACHE_TTL:
+    if not force and economic_calendar_cache["data"] and (now - economic_calendar_cache["timestamp"]) < ECONOMIC_CACHE_TTL:
         print("Economic calendar cache hit")
         return economic_calendar_cache["data"]
 
@@ -2809,15 +3099,18 @@ async def get_economic_calendar(current_user=Depends(get_current_user)):
     usd_actuals = await get_cached_usd_actuals()
 
     cleaned = []
+    extra   = []      # China PMI etc. — stored for Edge Finder's metals, never shown in the public calendar
     seen    = set()
 
     for e in events:
         country = e.get("country", "")
         impact  = e.get("impact", "")
 
-        if country not in majors:
-            continue
-        if impact not in ("High", "Medium"):
+        title_l      = e.get("title", "").lower()
+        is_china_pmi = country == "CNY" and "pmi" in title_l
+        is_public    = country in majors and impact in ("High", "Medium")
+        history_only = (country in majors and impact == "Low" and _matches_scoring(title_l)) or is_china_pmi
+        if not (is_public or history_only):
             continue
 
         key = (e.get("title", ""), country, e.get("date", ""))
@@ -2838,7 +3131,7 @@ async def get_economic_calendar(current_user=Depends(get_current_user)):
                 if metric["date"][:7] == event_date[:7]:  # same year-month
                     actual_value = f"{metric['value']}{metric['unit']}"
 
-        cleaned.append({
+        item = {
             "event":    e.get("title", ""),
             "country":  country,
             "impact":   impact.lower(),
@@ -2846,13 +3139,18 @@ async def get_economic_calendar(current_user=Depends(get_current_user)):
             "forecast": e.get("forecast", "") or "",
             "previous": e.get("previous", "") or "",
             "date":     e.get("date", "")
-        })
+        }
+        (cleaned if is_public else extra).append(item)
 
     cleaned.sort(key=lambda x: x["date"])
 
     economic_calendar_cache["data"]      = cleaned
     economic_calendar_cache["timestamp"] = now
     save_persistent_cache("economic_calendar", cleaned)
+    try:
+        _merge_calendar_history(cleaned + extra)
+    except Exception as ex:
+        print(f"Calendar history save failed: {ex}", flush=True)
 
     return cleaned
 
@@ -3182,9 +3480,14 @@ WEEKLY_CHALLENGES = [
 ]
 
 def _current_week_key():
-    now = datetime.utcnow()
-    week_num = now.isocalendar()[1]
-    return f"{now.year}-W{week_num:02d}"
+    iso = datetime.utcnow().isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"       # ISO *year* (late-December dates belong to next year's W01)
+
+
+def _week_bounds(week_key: str):
+    """"2026-W48" -> (Monday 00:00, next Monday 00:00), naive UTC."""
+    monday = datetime.strptime(week_key + "-1", "%G-W%V-%u")
+    return monday, monday + timedelta(days=7)
 
 
 def _get_or_create_challenge(db: Session, user_id: str) -> UserChallenge:
@@ -3216,46 +3519,52 @@ def _get_or_create_challenge(db: Session, user_id: str) -> UserChallenge:
     return new
 
 
-def _evaluate_challenge(challenge: UserChallenge, trades, journals) -> bool:
-    now    = datetime.utcnow()
-    monday = now - timedelta(days=now.weekday())
-    monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
+def _challenge_status(challenge: UserChallenge, trades, journals, now=None):
+    """-> (status, progress). status is "in_progress", "achieved" or "failed".
 
-    week_trades  = [t for t in trades  if t.created_at >= monday]
-    week_journals = [j for j in journals if hasattr(j, 'created_at') and j.created_at and j.created_at >= monday]
-
-    rule  = challenge.rule_type
-    value = challenge.rule_value
+    "Stay under" rules (trade limit, loss streak) used to count as achieved on Monday
+    morning with zero trades, and `achieved` was never taken back. Now they can only be
+    achieved once the week is over without a breach, and show "failed" the moment they're broken.
+    Everything is evaluated against the challenge's OWN week."""
+    now = now or datetime.utcnow()
+    start, end = _week_bounds(challenge.week)
+    week_trades = sorted([t for t in trades if start <= t.created_at < end], key=lambda t: t.created_at)
+    week_over, n = now >= end, len(week_trades)
+    rule, value = challenge.rule_type, challenge.rule_value
 
     if rule == "no_loss_streak":
-        # check max consecutive losses this week
-        max_loss = current_loss = 0
-        for t in sorted(week_trades, key=lambda x: x.created_at):
-            if t.profit < 0:
-                current_loss += 1
-                max_loss = max(max_loss, current_loss)
-            else:
-                current_loss = 0
-        return max_loss < value
+        longest = run = 0
+        for t in week_trades:
+            run = run + 1 if t.profit < 0 else 0
+            longest = max(longest, run)
+        status = "failed" if longest > value else "achieved" if week_over else "in_progress"
+        return status, longest
 
-    elif rule == "journal_every_trade":
-        if not week_trades:
-            return False
-        return len(week_journals) >= len(week_trades)
+    if rule == "trade_limit":
+        status = "failed" if n > value else "achieved" if week_over else "in_progress"
+        return status, n
 
-    elif rule == "win_rate":
-        if not week_trades:
-            return False
-        wins = len([t for t in week_trades if t.profit > 0])
-        return (wins / len(week_trades)) * 100 >= value
+    if rule == "win_rate":
+        rate = round(sum(1 for t in week_trades if t.profit > 0) / n * 100, 1) if n else None
+        if not week_over:
+            return "in_progress", rate
+        return ("achieved" if rate is not None and rate >= value else "failed"), rate
 
-    elif rule == "trade_limit":
-        return len(week_trades) <= value
+    if rule == "profit_target":
+        total = round(sum(t.profit for t in week_trades), 2)
+        if total >= value:
+            return "achieved", total
+        return ("failed" if week_over else "in_progress"), total
 
-    elif rule == "profit_target":
-        return sum(t.profit for t in week_trades) >= value
+    if rule == "journal_every_trade":
+        journaled = {j.trade_id for j in journals}
+        done = sum(1 for t in week_trades if t.id in journaled)
+        progress = f"{done}/{n}"
+        if not week_over:
+            return "in_progress", progress
+        return ("achieved" if n > 0 and done == n else "failed"), progress
 
-    return False
+    return "in_progress", None
 
 
 @app.get("/challenges/current")
@@ -3263,71 +3572,50 @@ def get_current_challenge(current_user=Depends(get_current_user), db: Session = 
     user_id = current_user["user_id"]
 
     account_ids = [a.id for a in db.query(Account).filter(Account.user_id == user_id).all()]
-    trades      = db.query(Trade).filter(Trade.account_id.in_(account_ids)).all()
+    trades      = db.query(Trade).filter(Trade.account_id.in_(account_ids)).all() if account_ids else []
     journals    = db.query(Journal).filter(Journal.user_id == user_id).all()
 
     challenge = _get_or_create_challenge(db, user_id)
-    achieved  = _evaluate_challenge(challenge, trades, journals)
+    status, progress = _challenge_status(challenge, trades, journals)
+    achieved = status == "achieved"
 
-    if achieved and not challenge.achieved:
-        challenge.achieved = True
+    if challenge.achieved != achieved:       # can now go back to False, too
+        challenge.achieved = achieved
         db.commit()
 
-    now    = datetime.utcnow()
-    monday = now - timedelta(days=now.weekday())
-    monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
-    week_trades = [t for t in trades if t.created_at >= monday]
-
-    # build progress context
-    progress = None
-    if challenge.rule_type == "win_rate" and week_trades:
-        wins = len([t for t in week_trades if t.profit > 0])
-        progress = round((wins / len(week_trades)) * 100, 1)
-    elif challenge.rule_type == "profit_target":
-        progress = round(sum(t.profit for t in week_trades), 2)
-    elif challenge.rule_type == "trade_limit":
-        progress = len(week_trades)
-    elif challenge.rule_type == "journal_every_trade":
-        week_journals = [j for j in journals if hasattr(j, 'created_at') and j.created_at and j.created_at >= monday]
-        progress = f"{len(week_journals)}/{len(week_trades)}"
-    elif challenge.rule_type == "no_loss_streak":
-        max_loss = current_loss = 0
-        for t in sorted(week_trades, key=lambda x: x.created_at):
-            if t.profit < 0:
-                current_loss += 1
-                max_loss = max(max_loss, current_loss)
-            else:
-                current_loss = 0
-        progress = max_loss
-
-    days_until_reset = 7 - datetime.utcnow().weekday()
-
+    start, end = _week_bounds(challenge.week)
     return {
         "week":             challenge.week,
         "rule_type":        challenge.rule_type,
         "rule_value":       challenge.rule_value,
         "description":      challenge.description,
         "achieved":         achieved,
+        "status":           status,
         "progress":         progress,
-        "days_until_reset": days_until_reset,
-        "week_trades":      len(week_trades)
+        "days_until_reset": 7 - datetime.utcnow().weekday(),
+        "week_trades":      len([t for t in trades if start <= t.created_at < end])
     }
 
 
 @app.get("/challenges/history")
 def get_challenge_history(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
-    challenges = db.query(UserChallenge).filter(
-        UserChallenge.user_id == current_user["user_id"]
-    ).order_by(UserChallenge.week.desc()).all()
+    user_id = current_user["user_id"]
+    challenges = db.query(UserChallenge).filter(UserChallenge.user_id == user_id).order_by(UserChallenge.week.desc()).all()
 
-    return [
-        {
-            "week":        c.week,
-            "description": c.description,
-            "achieved":    c.achieved
-        }
-        for c in challenges
-    ]
+    account_ids = [a.id for a in db.query(Account).filter(Account.user_id == user_id).all()]
+    trades   = db.query(Trade).filter(Trade.account_id.in_(account_ids)).all() if account_ids else []
+    journals = db.query(Journal).filter(Journal.user_id == user_id).all()
+
+    out, dirty = [], False
+    for c in challenges:
+        status, _ = _challenge_status(c, trades, journals)   # past weeks are finalised here
+        if c.achieved != (status == "achieved"):
+            c.achieved = status == "achieved"; dirty = True
+        out.append({"week": c.week, "description": c.description,
+                    "achieved": status == "achieved", "status": status})
+    if dirty:
+        db.commit()
+    return out
 
 #--------
 #  MACRO MATRIX
@@ -3340,169 +3628,148 @@ policy_rates_cache = {"data": None, "timestamp": 0}
 POLICY_RATES_CACHE_TTL = 6 * 3600  # 6 hours
 
 POLICY_RATES_FALLBACK = {
-    "JPY": {"rate": 0.50, "stance": "hiking",  "trend": "hiking"},
-    "AUD": {"rate": 3.85, "stance": "cutting", "trend": "cutting"},
-    "CAD": {"rate": 2.75, "stance": "hold",    "trend": "cutting"},
-    "NZD": {"rate": 3.25, "stance": "cutting", "trend": "cutting"},
-    "CHF": {"rate": 0.00, "stance": "hold",    "trend": "neutral"},
-    "ZAR": {"rate": 7.50, "stance": "cutting", "trend": "cutting"},
+    # Checked against central bank releases on 10 Dec 2026.
+    "JPY": {"rate": 1.25, "stance": "hiking",  "trend": "hiking"},   # last hike 18 Sep 2026
+    "AUD": {"rate": 4.85, "stance": "hiking",  "trend": "hiking"},   # hiked Nov 2026, held 8 Dec
+    "CAD": {"rate": 2.75, "stance": "hiking",  "trend": "hiking"},   # hiked 9 Dec 2026
+    "NZD": {"rate": 3.00, "stance": "hiking",  "trend": "hiking"},   # hiked 9 Dec 2026
+    "CHF": {"rate": 0.00, "stance": "hold",    "trend": "cutting"},  # last cut Jun 2025, held 10 Dec 2026
+    "ZAR": {"rate": 7.25, "stance": "hiking",  "trend": "hiking"},   # hiked Sep 2026, held 19 Nov
 }
 
-def _derive_stance(current: float, previous: float) -> dict:
-    """Derive stance and trend from current vs previous rate."""
-    if current > previous:
-        return {"stance": "hiking",  "trend": "hiking"}
-    if current < previous:
-        return {"stance": "cutting", "trend": "cutting"}
-    return {"stance": "hold", "trend": "neutral"}
+STANCE_RECENT_DAYS = 120    # moved within ~4 months -> still "hiking"/"cutting"
+TREND_RECENT_DAYS  = 365    # moved within a year -> the trend is that direction
+
+
+def _stance_from_series(points):
+    """points: chronological [(date or None, rate)].
+    The old code compared today's value with yesterday's on a DAILY series, so the stance
+    was "hold" on every day except the day of a decision. Now we find the last time the
+    rate actually changed, and how long ago that was."""
+    cur = points[-1][1]
+    change_i = None
+    for i in range(len(points) - 2, -1, -1):
+        if points[i][1] != cur:
+            change_i = i + 1
+            break
+    if change_i is None:
+        return {"rate": cur, "previous": cur, "stance": "hold", "trend": "neutral"}
+
+    prev  = points[change_i - 1][1]
+    when  = points[change_i][0]
+    days  = (date.today() - when).days if when else (len(points) - 1 - change_i)   # daily series
+    direction = "hiking" if cur > prev else "cutting"
+    return {
+        "rate": cur, "previous": prev,
+        "stance": direction if days <= STANCE_RECENT_DAYS else "hold",
+        "trend":  direction if days <= TREND_RECENT_DAYS  else "neutral",
+    }
 
 
 async def _fetch_fred_rate(client: httpx.AsyncClient, series_id: str):
-    """Fetch latest value for a FRED series. Returns (current, previous) or (None, None)."""
     fred_key = os.getenv("FRED_API_KEY")
     if not fred_key:
-        return None, None
+        return None
     try:
         res = await client.get(
             "https://api.stlouisfed.org/fred/series/observations",
             params={
-                "series_id":        series_id,
-                "api_key":          fred_key,
-                "file_type":        "json",
-                "sort_order":       "desc",
-                "observation_start": "2023-01-01",
-                "limit":            2
+                "series_id": series_id, "api_key": fred_key, "file_type": "json",
+                "sort_order": "desc", "observation_start": "2023-01-01", "limit": 600
             },
             timeout=15.0
         )
-        data = res.json()
-        obs  = [o for o in data.get("observations", []) if o.get("value") != "."]
-        if len(obs) >= 1:
-            current  = round(float(obs[0]["value"]), 2)
-            previous = round(float(obs[1]["value"]), 2) if len(obs) >= 2 else current
-            return current, previous
+        obs = [o for o in res.json().get("observations", []) if o.get("value") not in (".", None)]
+        points = [(date.fromisoformat(o["date"]), round(float(o["value"]), 2)) for o in reversed(obs)]
+        return _stance_from_series(points) if points else None
     except Exception as e:
         print(f"FRED fetch failed for {series_id}: {str(e)}")
-    return None, None
+        return None
 
 
-async def _fetch_ecb_rate(client: httpx.AsyncClient) -> tuple:
-    """Fetch ECB deposit facility rate from ECB SDMX API."""
+async def _fetch_ecb_rate(client: httpx.AsyncClient):
+    """ECB deposit facility rate (SDMX)."""
     try:
         res = await client.get(
             "https://data-api.ecb.europa.eu/service/data/FM/D.U2.EUR.4F.KR.DFR.LEV",
-            params={"format": "jsondata", "lastNObservations": 2},
+            params={"format": "jsondata", "lastNObservations": 400},
             headers={"Accept": "application/json"},
-            timeout=15.0,
-            follow_redirects=True
+            timeout=15.0, follow_redirects=True
         )
-        data  = res.json()
-        obs   = data["dataSets"][0]["series"]["0:0:0:0:0:0:0"]["observations"]
-        dates = sorted(obs.keys(), key=lambda x: int(x), reverse=True)
-        current  = round(float(obs[dates[0]][0]), 2)
-        previous = round(float(obs[dates[1]][0]), 2) if len(dates) >= 2 else current
-        return current, previous
+        data   = res.json()
+        series = next(iter(data["dataSets"][0]["series"].values()))
+        obs    = series["observations"]
+        dates  = {}
+        try:
+            for i, v in enumerate(data["structure"]["dimensions"]["observation"][0]["values"]):
+                dates[str(i)] = date.fromisoformat(v["id"][:10])
+        except Exception:
+            dates = {}
+        points = [(dates.get(k), round(float(obs[k][0]), 2)) for k in sorted(obs.keys(), key=int)]
+        return _stance_from_series(points) if points else None
     except Exception as e:
         print(f"ECB rate fetch failed: {str(e)}")
-        return None, None
+        return None
 
 
-async def _fetch_boe_rate(client: httpx.AsyncClient) -> tuple:
+async def _fetch_boe_rate(client: httpx.AsyncClient):
     try:
         res = await client.get(
             "https://www.bankofengland.co.uk/boeapps/iadb/fromshowcolumns.asp",
-            params={
-                "csv.x":     "yes",
-                "Datefrom":  "01/Jan/2023",
-                "Dateto":    "now",
-                "SeriesCodes": "IUMABEDR",
-                "CSVF":      "TN",
-                "UsingCodes": "Y"
-            },
-            timeout=15.0,
-            follow_redirects=True
+            params={"csv.x": "yes", "Datefrom": "01/Jan/2023", "Dateto": "now",
+                    "SeriesCodes": "IUMABEDR", "CSVF": "TN", "UsingCodes": "Y"},
+            timeout=15.0, follow_redirects=True
         )
-
-        print(f"BoE raw response preview: {res.text[:300]}", flush=True)
-
-        lines = [l.strip() for l in res.text.strip().split("\n") if l.strip()]
-
-        # skip any header lines — data rows start with a date-like value
-        data_rows = []
-        for line in lines:
-            parts = line.split(",")
+        points = []
+        for line in res.text.strip().split("\n"):
+            parts = line.strip().split(",")
             if len(parts) >= 2:
                 try:
-                    float(parts[1].strip())
-                    data_rows.append(parts)
+                    value = round(float(parts[1].strip()), 2)
                 except ValueError:
-                    continue  # skip header/non-numeric rows
-
-        if len(data_rows) >= 1:
-            current  = round(float(data_rows[-1][1].strip()), 2)
-            previous = round(float(data_rows[-2][1].strip()), 2) if len(data_rows) >= 2 else current
-            return current, previous
-
+                    continue                                   # header / non-numeric row
+                try:
+                    when = datetime.strptime(parts[0].strip(), "%d %b %Y").date()
+                except ValueError:
+                    when = None
+                points.append((when, value))
+        return _stance_from_series(points) if points else None
     except Exception as e:
         print(f"BoE rate fetch failed: {str(e)}", flush=True)
-    return None, None
+        return None
 
 
 async def fetch_policy_rates() -> dict:
-    """
-    Fetch policy rates from official free sources:
-    - USD: FRED (DFEDTARU series — fed funds target upper bound)
-    - EUR: ECB SDMX API (deposit facility rate)
-    - GBP: BoE Open Data API
-    - Others: hardcoded fallback (updated manually when CBs change)
-    Returns dict keyed by currency code.
-    """
+    """USD (FRED), EUR (ECB), GBP (BoE) live; the rest use the manual table above."""
     now = time.time()
-
     if policy_rates_cache["data"] and (now - policy_rates_cache["timestamp"]) < POLICY_RATES_CACHE_TTL:
         return policy_rates_cache["data"]
 
     rates = {}
+    live = {"USD": ("FRED", {"rate": 4.25, "stance": "hiking",  "trend": "hiking"}),
+            "EUR": ("ECB",  {"rate": 2.50, "stance": "hiking",  "trend": "hiking"}),
+            "GBP": ("BoE",  {"rate": 4.00, "stance": "hiking",  "trend": "hiking"})}
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
-
-        # ── USD via FRED ──────────────────────────────────────────
-        usd_current, usd_prev = await _fetch_fred_rate(client, "DFEDTARU")
-        if usd_current is not None:
-            stance = _derive_stance(usd_current, usd_prev)
-            rates["USD"] = {"rate": usd_current, **stance}
-            print(f"USD rate fetched from FRED: {usd_current}%", flush=True)
+        results = {
+            "USD": await _fetch_fred_rate(client, "DFEDTARU"),
+            "EUR": await _fetch_ecb_rate(client),
+            "GBP": await _fetch_boe_rate(client),
+        }
+    for ccy, (source, fallback) in live.items():
+        r = results[ccy]
+        if r:
+            rates[ccy] = r
+            print(f"{ccy} rate from {source}: {r['rate']}% ({r['stance']}, trend {r['trend']})", flush=True)
         else:
-            rates["USD"] = {"rate": 3.75, "stance": "hold", "trend": "cutting"}
-            print("USD rate: using fallback", flush=True)
+            rates[ccy] = fallback
+            print(f"{ccy} rate: using fallback", flush=True)
 
-        # ── EUR via ECB ───────────────────────────────────────────
-        eur_current, eur_prev = await _fetch_ecb_rate(client)
-        if eur_current is not None:
-            stance = _derive_stance(eur_current, eur_prev)
-            rates["EUR"] = {"rate": eur_current, **stance}
-            print(f"EUR rate fetched from ECB: {eur_current}%", flush=True)
-        else:
-            rates["EUR"] = {"rate": 2.15, "stance": "cutting", "trend": "cutting"}
-            print("EUR rate: using fallback", flush=True)
-
-        # ── GBP via BoE ───────────────────────────────────────────
-        gbp_current, gbp_prev = await _fetch_boe_rate(client)
-        if gbp_current is not None:
-            stance = _derive_stance(gbp_current, gbp_prev)
-            rates["GBP"] = {"rate": gbp_current, **stance}
-            print(f"GBP rate fetched from BoE: {gbp_current}%", flush=True)
-        else:
-            rates["GBP"] = {"rate": 4.25, "stance": "cutting", "trend": "cutting"}
-            print("GBP rate: using fallback", flush=True)
-
-    # ── Remaining CBs — hardcoded fallback ────────────────────────
     for ccy, data in POLICY_RATES_FALLBACK.items():
         rates[ccy] = data
 
     policy_rates_cache["data"]      = rates
     policy_rates_cache["timestamp"] = now
-
     return rates
 
 ## MACRO MATRIX
@@ -3617,6 +3884,7 @@ async def _compute_macro_matrix():
         rows.append({
             "currency":        ccy,
             "rate":            rate,
+            "rate_previous":   pol.get("previous"),
             "rate_stance":     stance,
             "rate_trend":      trend,
             "cpi":             cpi,
