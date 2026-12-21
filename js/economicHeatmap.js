@@ -170,7 +170,7 @@ function populateCountryFilter() {
     const sel = document.getElementById("countryFilter");
     sel.innerHTML = `<option value="all">All Countries</option>`;
     COUNTRIES.forEach(c => {
-        sel.innerHTML += `<option value="${c.code}">${c.flag} ${c.code}</option>`;
+        sel.innerHTML += `<option value="${esc(c.code)}">${esc(c.flag)} ${esc(c.code)}</option>`;
     });
 }
 
@@ -244,20 +244,20 @@ function renderTable() {
 
         return `
             <tr>
-                <td><div class="event-name">${ev.event}</div></td>
+                <td><div class="event-name">${esc(ev.event)}</div></td>
                 <td>
                     <div class="event-country">
                         <span>${flagFor(ev.country)}</span>
-                        <span>${ev.country}</span>
+                        <span>${esc(ev.country)}</span>
                     </div>
                 </td>
                 <td>
-                    <span class="impact-badge impact-${ev.impact}">
-                        ${ev.impact === "high" ? "●" : "◐"} ${ev.impact.charAt(0).toUpperCase() + ev.impact.slice(1)}
+                    <span class="impact-badge impact-${esc(ev.impact)}">
+                        ${ev.impact === "high" ? "●" : "◐"} ${esc(String(ev.impact).charAt(0).toUpperCase() + String(ev.impact).slice(1))}
                     </span>
                 </td>
-                <td class="num-cell val-actual">${released ? actual.raw : "—"}</td>
-                <td class="num-cell val-forecast">${forecast.raw || "—"}</td>
+                <td class="num-cell val-actual">${released ? esc(actual.raw) : "—"}</td>
+                <td class="num-cell val-forecast">${esc(forecast.raw) || "—"}</td>
                 <td class="num-cell change-cell">${changeHtml}</td>
                 <td class="date-cell">
                     ${recent ? `<span class="date-recent">⚡ ${dateDisplay}</span>` : dateDisplay}

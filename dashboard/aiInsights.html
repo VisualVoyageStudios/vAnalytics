@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://s3.tradingview.com; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://fonts.googleapis.com; font-src 'self' data: https://cdnjs.cloudflare.com https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://vanalytics.onrender.com http://127.0.0.1:5001 http://localhost:5001; frame-src https://s.tradingview.com https://www.tradingview-widget.com https://www.tradingview.com; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AI Insights | Voyager Analytics</title>
 
@@ -10,7 +11,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" integrity="sha384-3B6NwesSXE7YJlcLI9RpRqGf2p/EgVH8BgoKTaUrmKNDkHPStTQ3EyoYjCGXaOTS" crossorigin="anonymous" referrerpolicy="no-referrer">
 <link rel="stylesheet" href="../css/global.css">
 <link rel="stylesheet" href="../css/dashboard.css">
 <link rel="stylesheet" href="../css/components.css">
@@ -224,7 +225,7 @@ async function loadInsights(){
         grid.innerHTML = `
             <div style="color:var(--muted); padding:60px 20px; text-align:center; grid-column:1/-1;">
                 <i class="fas fa-triangle-exclamation" style="font-size:2rem; display:block; margin-bottom:16px; opacity:0.3;"></i>
-                <p>${err.message || "Could not load insights. Try again."}</p>
+                <p>${esc(err.message || "Could not load insights. Try again.")}</p>
             </div>
         `;
     }
@@ -295,13 +296,13 @@ function renderInsights(insights){
                             ${cfg.label}
                         </div>
                         <div style="font-weight:700; font-size:15px; margin-top:1px;">
-                            ${insight.title}
+                            ${esc(insight.title)}
                         </div>
                     </div>
                 </div>
 
                 <p style="font-size:13px; color:var(--muted); line-height:1.7;">
-                    ${insight.detail}
+                    ${esc(insight.detail)}
                 </p>
             </div>
         `;

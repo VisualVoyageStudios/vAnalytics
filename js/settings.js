@@ -48,6 +48,7 @@ async function loadSubscription(){
             headers: { "Authorization": `Bearer ${token}` }
         });
         const data = await res.json();
+        window._hasUsablePassword = data.has_usable_password;
         const tier = data.subscription_type || "free";
 
         if(tier === "lifetime"){
@@ -356,9 +357,25 @@ document.getElementById("clearDataBtn").addEventListener("click", async () => {
 document.getElementById("deleteAccountBtn").addEventListener("click", async () => {
     if (!confirm("This will permanently delete your Voyager account and ALL data. This cannot be undone. Are you sure?")) return;
     const msg = document.getElementById("clearMsg");
+
+    // Re-authenticate: password accounts re-enter their password,
+    // Google-only accounts type DELETE.
+    let body;
+    if (window._hasUsablePassword === false) {
+        const typed = prompt('Type DELETE to permanently delete your account:');
+        if (typed === null) return;
+        body = { confirm: typed.trim() };
+    } else {
+        const pw = prompt("Enter your password to confirm account deletion:");
+        if (pw === null) return;
+        body = { password: pw };
+    }
+
     try {
         const res  = await fetch(`${API_URL}/auth/delete-account`, {
-            method: "DELETE", headers: { "Authorization": `Bearer ${token}` }
+            method: "DELETE",
+            headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify(body)
         });
         const data = await res.json();
         if (res.ok) {

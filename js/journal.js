@@ -377,7 +377,7 @@ async function loadMistakePatterns(){
                         <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
                             <div>
                                 <span style="font-size:12px; margin-right:6px;">${freq}</span>
-                                <strong style="font-size:15px;">${p.pattern}</strong>
+                                <strong style="font-size:15px;">${esc(p.pattern)}</strong>
                             </div>
                             <div style="display:flex; gap:8px; align-items:center;">
                                 <span style="
@@ -388,12 +388,12 @@ async function loadMistakePatterns(){
                                     border-radius: 20px;
                                     border: 1px solid ${cfg.border};
                                 ">${cfg.label} severity</span>
-                                <span style="font-size:11px; color:var(--muted); text-transform:capitalize;">${p.frequency}</span>
+                                <span style="font-size:11px; color:var(--muted); text-transform:capitalize;">${esc(p.frequency)}</span>
                             </div>
                         </div>
 
                         <p style="font-size:13px; color:var(--muted); line-height:1.7; margin-bottom:12px;">
-                            ${p.description}
+                            ${esc(p.description)}
                         </p>
 
                         <div style="
@@ -405,7 +405,7 @@ async function loadMistakePatterns(){
                             gap: 8px;
                         ">
                             <i class="fas fa-lightbulb" style="color:#f59e0b; margin-top:2px; font-size:12px; flex-shrink:0;"></i>
-                            <p style="font-size:12px; color:white; line-height:1.6; margin:0;">${p.advice}</p>
+                            <p style="font-size:12px; color:white; line-height:1.6; margin:0;">${esc(p.advice)}</p>
                         </div>
                     </div>
                 `;

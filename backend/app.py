@@ -4,6 +4,8 @@ import uuid
 import httpx
 import json
 import hashlib
+import hmac
+import secrets
 import time
 import calendar
 import traceback
@@ -24,7 +26,7 @@ from fastapi.responses import RedirectResponse, JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from database import engine, get_db, SessionLocal
 from models.user import Base, User
@@ -134,6 +136,9 @@ MIGRATIONS = [
     "ALTER TABLE accounts ADD COLUMN api_token VARCHAR",
     "UPDATE trades SET order_type = 'BUY' WHERE order_type = '0'",
     "UPDATE trades SET order_type = 'SELL' WHERE order_type = '1'",
+    # tickets are unique per account, not globally (the old constraint let users collide)
+    "ALTER TABLE trades DROP CONSTRAINT IF EXISTS trades_ticket_key",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_trades_account_ticket ON trades (account_id, ticket)",
 ]
 
 with engine.connect() as conn:
@@ -153,7 +158,27 @@ app = FastAPI(
     openapi_url="/openapi.json" if _docs_on else None,
 )
 
-limiter = Limiter(key_func=get_remote_address)
+# ── Client IP for rate limiting ──────────────────────────────────────
+# Behind Render's proxy the socket peer is the proxy, so every user would share one
+# rate-limit bucket. X-Forwarded-For lists the chain; each trusted proxy appends the
+# address it saw. TRUSTED_PROXY_HOPS = how many proxies in front of us are ours, so we
+# read the entry they added and ignore anything a client put at the front of the list
+# (which is spoofable). 0 = trust nothing and use the socket peer.
+TRUSTED_PROXY_HOPS = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "1") or 0))
+_client_ip_logged = False
+
+def _client_ip(request: Request) -> str:
+    global _client_ip_logged
+    peer  = request.client.host if request.client else "unknown"
+    xff   = request.headers.get("x-forwarded-for", "")
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    picked = parts[-TRUSTED_PROXY_HOPS] if TRUSTED_PROXY_HOPS and len(parts) >= TRUSTED_PROXY_HOPS else peer
+    if not _client_ip_logged:      # one line in the logs so you can confirm the hop count is right
+        _client_ip_logged = True
+        print(f"client-ip check: peer={peer} x-forwarded-for={xff!r} hops={TRUSTED_PROXY_HOPS} -> {picked}", flush=True)
+    return picked
+
+limiter = Limiter(key_func=_client_ip)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
@@ -174,17 +199,35 @@ CORS_ORIGINS = [
     "https://vanalytics.visualvoyagerbsn.workers.dev",
     "https://voyageranalytics.netlify.app",
     "https://visualvoyagestudios.github.io",
-    "http://127.0.0.1:5500",
-    "http://localhost:5500"
 ]
+# Local development origins are only allowed when you ask for them (DEV_CORS=1 in your .env)
+if os.getenv("DEV_CORS") == "1":
+    CORS_ORIGINS += ["http://127.0.0.1:5500", "http://localhost:5500"]
+CORS_ORIGINS += [o.strip().rstrip("/") for o in os.getenv("CORS_EXTRA_ORIGINS", "").split(",") if o.strip()]
 
+# The site authenticates with a Bearer header, never cookies, so credentialed CORS is off.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"]
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    h = response.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Referrer-Policy", "no-referrer")
+    h.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if not request.url.path.startswith(("/docs", "/openapi.json")):
+        h.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    if request.headers.get("authorization"):
+        h["Cache-Control"] = "no-store"          # never let a proxy / browser keep a user's data
+    return response
 
 ## premium dependency gate
 TIER_RANK = {"free": 0, "monthly": 1, "lifetime": 2}
@@ -372,16 +415,24 @@ async def _groq_chat(prompt: str, max_tokens: int) -> str:
 # ── TradeImport schema
 
 class TradeImport(BaseModel):
-    ticket: str
-    symbol: str
-    order_type: str
-    lot_size: float
-    open_price: float
-    close_price: float
-    profit: float
-    time: int
-    stop_loss: Optional[float] = None
-    take_profit: Optional[float] = None
+    ticket: str      = Field(min_length=1, max_length=64)
+    symbol: str      = Field(min_length=1, max_length=32)
+    order_type: str  = Field(max_length=10)
+    lot_size: float  = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    open_price: float  = Field(ge=0, le=1e12, allow_inf_nan=False)
+    close_price: float = Field(ge=0, le=1e12, allow_inf_nan=False)
+    profit: float    = Field(ge=-1e12, le=1e12, allow_inf_nan=False)
+    time: int        = Field(ge=0, le=4_102_444_800)      # up to year 2100: keeps fromtimestamp() from raising
+    stop_loss: Optional[float]   = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)
+    take_profit: Optional[float] = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)
+
+    @field_validator("order_type")
+    @classmethod
+    def _order_type(cls, v):
+        v = v.strip().upper()
+        if v not in ("BUY", "SELL"):
+            raise ValueError("order_type must be BUY or SELL")
+        return v
 
 MAX_IMPORT_BATCH = 5000
 
@@ -455,6 +506,36 @@ def home():
 #  AUTH
 # ─────────────────────────────────────────
 
+# ── Failed-login lockout (per email, on top of the per-IP rate limit) ──
+# In-memory: it resets on restart and isn't shared between workers, which is fine for a
+# brake on password guessing. A locked email can still sign in with Google.
+LOGIN_FAIL_LIMIT  = 10
+LOGIN_FAIL_WINDOW = 15 * 60
+_login_failures: dict = {}
+_login_lock = threading.Lock()
+
+def _login_recent(email: str) -> list:
+    cutoff = time.time() - LOGIN_FAIL_WINDOW
+    return [t for t in _login_failures.get(email, []) if t > cutoff]
+
+def _login_locked(email: str) -> bool:
+    with _login_lock:
+        return len(_login_recent(email)) >= LOGIN_FAIL_LIMIT
+
+def _login_record_failure(email: str) -> None:
+    with _login_lock:
+        if len(_login_failures) > 10000:       # bound memory: drop expired entries first
+            for k in [k for k in _login_failures if not _login_recent(k)]:
+                _login_failures.pop(k, None)
+            if len(_login_failures) > 10000:
+                _login_failures.clear()
+        _login_failures[email] = _login_recent(email) + [time.time()]
+
+def _login_clear(email: str) -> None:
+    with _login_lock:
+        _login_failures.pop(email, None)
+
+
 @app.post("/register")
 @limiter.limit("5/minute")
 def register_user(request: Request, user: UserRegister, db: Session = Depends(get_db)):
@@ -482,12 +563,17 @@ def register_user(request: Request, user: UserRegister, db: Session = Depends(ge
 @app.post("/login")
 @limiter.limit("10/minute")
 def login_user(request: Request, user: UserLogin, db: Session = Depends(get_db)):
+    if _login_locked(user.email):
+        raise HTTPException(status_code=429, detail="Too many failed sign-in attempts. Try again in 15 minutes, or use Google sign-in.")
     db_user = db.query(User).filter(User.email == user.email).first()
     if not db_user:
         burn_password_check()  # same response time whether or not the email exists
+        _login_record_failure(user.email)   # unknown emails count too, so locking doesn't reveal which exist
         raise HTTPException(status_code=401, detail="Invalid credentials")
     if not verify_password(user.password, db_user.password_hash):
+        _login_record_failure(user.email)
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    _login_clear(user.email)
     token = create_access_token({
         "user_id": db_user.id,
         "email":   db_user.email,
@@ -510,7 +596,8 @@ def get_me(current_user=Depends(get_current_user), db: Session = Depends(get_db)
         "is_premium": user.is_premium,
         "subscription_type": tier,   # effective tier — what the frontend uses to gate pages
         "total_paid": user.total_paid,
-        "remaining_to_lifetime": remaining
+        "remaining_to_lifetime": remaining,
+        "has_usable_password": user.has_usable_password is not False,
     }
 
 
@@ -545,12 +632,28 @@ def change_password(
     return {"message": "Password updated", "token": new_token}
 
 
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(default="", max_length=200)
+    confirm:  str = Field(default="", max_length=20)
+
+
 @app.delete("/auth/delete-account")
-async def delete_account_user(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+async def delete_account_user(request: Request, payload: Optional[DeleteAccountRequest] = None,
+                              current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     user_id = current_user["user_id"]
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+
+    # A stolen session token alone must not be enough to destroy an account:
+    # password accounts re-enter their password; Google-only accounts type DELETE.
+    payload = payload or DeleteAccountRequest()
+    if user.has_usable_password is not False:
+        if not payload.password or not verify_password(payload.password, user.password_hash):
+            raise HTTPException(status_code=400, detail="Password is incorrect")
+    elif payload.confirm.strip().upper() != "DELETE":
+        raise HTTPException(status_code=400, detail="Type DELETE to confirm")
 
     # Stop recurring billing before the account disappears
     await _safe_disable_subscription(user)
@@ -577,16 +680,29 @@ def _google_fail_redirect():
     return RedirectResponse(url=f"{FRONTEND_URL}/auth.html?error=google_failed")
 
 
+_G_STATE_COOKIE = "g_state"
+_COOKIE_SECURE  = not os.getenv("GOOGLE_REDIRECT_URI", "https://").startswith("http://")
+
+
 @app.get("/auth/google/login")
-def google_login():
+@limiter.limit("20/minute")
+def google_login(request: Request):
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(status_code=503, detail="Google sign-in is not configured yet")
-    # Signed, expiring `state` ties the callback to a login we started (CSRF protection)
-    return RedirectResponse(url=build_google_auth_url(create_state_token("google")))
+    # Signed, expiring `state` ties the callback to a login we started, and its nonce is also
+    # set as an httpOnly cookie so only the browser that started the sign-in can finish it
+    # (stops an attacker handing a victim a link that signs them in to the attacker's account).
+    nonce = secrets.token_urlsafe(24)
+    resp = RedirectResponse(url=build_google_auth_url(create_state_token("google", {"n": nonce})))
+    resp.set_cookie(_G_STATE_COOKIE, nonce, max_age=600, httponly=True,
+                    secure=_COOKIE_SECURE, samesite="lax", path="/auth/google")
+    return resp
 
 
 @app.get("/auth/google/callback")
+@limiter.limit("20/minute")
 async def google_callback(
+    request: Request,
     code: Optional[str] = None,
     state: Optional[str] = None,
     error: Optional[str] = None,
@@ -595,9 +711,12 @@ async def google_callback(
     if error or not code or not state:
         return _google_fail_redirect()
     try:
-        decode_state_token(state, "google")
+        state_payload = decode_state_token(state, "google")
     except Exception:
         return _google_fail_redirect()
+    cookie_nonce = request.cookies.get(_G_STATE_COOKIE, "")
+    if not cookie_nonce or not hmac.compare_digest(str(state_payload.get("n", "")), cookie_nonce):
+        return _google_fail_redirect()      # this browser did not start this sign-in
 
     userinfo = await exchange_google_code(code)
     email = (userinfo.get("email") or "").strip().lower()
@@ -637,7 +756,9 @@ async def google_callback(
     })
     # Token goes in the URL *fragment* — fragments are never sent to servers or
     # written to server logs, and auth-callback.html strips it from history.
-    return RedirectResponse(url=f"{FRONTEND_URL}/auth-callback.html#token={token}")
+    resp = RedirectResponse(url=f"{FRONTEND_URL}/auth-callback.html#token={token}")
+    resp.delete_cookie(_G_STATE_COOKIE, path="/auth/google")
+    return resp
 
 
 # ─────────────────────────────────────────
@@ -659,7 +780,8 @@ def _account_out(a: Account) -> dict:
 
 
 @app.post("/accounts")
-def create_account(account: AccountCreate, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("30/minute")
+def create_account(request: Request, account: AccountCreate, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     new_account = Account(
         id=str(uuid4()),
         user_id=current_user["user_id"],
@@ -749,7 +871,8 @@ def _paystack_user(db: Session, data: dict) -> Optional[User]:
 
 
 @app.post("/payments/paystack/initialize-lifetime")
-async def paystack_lifetime(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("10/minute")
+async def paystack_lifetime(request: Request, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     user = db.query(User).filter(User.id == current_user["user_id"]).first()
     if effective_tier(user.subscription_type, bool(user.is_premium)) == "lifetime":
         raise HTTPException(status_code=400, detail="You already have lifetime access")
@@ -762,7 +885,8 @@ async def paystack_lifetime(current_user=Depends(get_current_user), db: Session 
 
 
 @app.post("/payments/paystack/initialize-subscription")
-async def paystack_subscription(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("10/minute")
+async def paystack_subscription(request: Request, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     user = db.query(User).filter(User.id == current_user["user_id"]).first()
     tier = effective_tier(user.subscription_type, bool(user.is_premium))
     if tier == "lifetime":
@@ -922,7 +1046,8 @@ def get_watchlist(current_user=Depends(get_current_user), db: Session = Depends(
 
 
 @app.post("/watchlist")
-def add_watchlist_item(payload: dict, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("30/minute")
+def add_watchlist_item(request: Request, payload: dict, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     symbol   = str(payload.get("symbol") or "").strip().upper()
     category = str(payload.get("category") or "forex").strip().lower()
     label    = str(payload.get("label") or symbol).strip()
@@ -1035,19 +1160,49 @@ def delete_trade(trade_id: str, current_user=Depends(get_current_user), db: Sess
     return {"message": "Trade deleted"}
 
 
+def _existing_tickets(db: Session, account_id: str) -> set:
+    """Tickets already stored for THIS account. Ticket numbers are only unique per broker
+    account, so checking across all users let one user block (or probe) another's imports."""
+    return {t for (t,) in db.query(Trade.ticket).filter(Trade.account_id == account_id, Trade.ticket.isnot(None)).all()}
+
+
+def _commit_new_trades(db: Session, new_trades: list) -> int:
+    """Insert trades. If a unique-constraint clash happens anyway (two imports racing, or an
+    old database still carrying the legacy global ticket constraint) fall back to row-by-row
+    so one clash can't throw away the whole batch. Returns how many rows were stored."""
+    try:
+        db.add_all(new_trades)
+        db.commit()
+        return len(new_trades)
+    except IntegrityError:
+        db.rollback()
+    stored = 0
+    for t in new_trades:
+        try:
+            with db.begin_nested():
+                db.add(t)
+            stored += 1
+        except IntegrityError:
+            continue
+    db.commit()
+    return stored
+
+
 @app.post("/trades/import")
-def import_trades(trades: List[TradeImport], current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("30/minute")
+def import_trades(request: Request, trades: List[TradeImport], current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     if len(trades) > MAX_IMPORT_BATCH:
         raise HTTPException(status_code=413, detail=f"Too many trades in one request (max {MAX_IMPORT_BATCH})")
     user_accounts = db.query(Account).filter(Account.user_id == current_user["user_id"]).all()
     if not user_accounts:
         raise HTTPException(status_code=404, detail="No account linked")
     account_id = user_accounts[0].id
-    imported = 0
+    seen = _existing_tickets(db, account_id)
+    new_trades = []
     for t in trades:
-        existing = db.query(Trade).filter(Trade.ticket == t.ticket).first()
-        if existing:
+        if t.ticket in seen:
             continue
+        seen.add(t.ticket)
         trade = Trade(
             id=str(uuid.uuid4()),
             account_id=account_id,
@@ -1062,10 +1217,9 @@ def import_trades(trades: List[TradeImport], current_user=Depends(get_current_us
             take_profit=t.take_profit,
             created_at=datetime.fromtimestamp(t.time)
         )
-        db.add(trade)
-        imported += 1
-    db.commit()
-    return {"status": "success", "imported": imported}
+        new_trades.append(trade)
+    imported = _commit_new_trades(db, new_trades)
+    return {"status": "success", "imported": imported, "skipped": len(trades) - imported}
 
 # ─────────────────────────────────────────
 #  TRADE IDEAS
@@ -1187,7 +1341,8 @@ async def get_trade_ideas(current_user=Depends(get_current_user)):
 # ─────────────────────────────────────────
 
 @app.delete("/data/clear")
-def clear_data(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def clear_data(request: Request, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     account_ids = [a.id for a in db.query(Account).filter(Account.user_id == current_user["user_id"]).all()]
     if account_ids:
         db.query(Trade).filter(Trade.account_id.in_(account_ids)).delete(synchronize_session=False)
@@ -1320,7 +1475,8 @@ MISTAKE_CACHE_TTL = 3600    # 1 hour
 
 
 @app.get("/journals/mistake-patterns")
-async def get_mistake_patterns(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("20/hour")
+async def get_mistake_patterns(request: Request, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     user_id = current_user["user_id"]
 
     # serve from cache if fresh
@@ -1672,7 +1828,8 @@ def get_risk_reward(
 # ─────────────────────────────────────────
 
 @app.post("/deriv/connect")
-def connect_deriv(payload: dict, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("10/minute")
+def connect_deriv(request: Request, payload: dict, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     api_token = (payload.get("api_token") or "").strip()
     if not api_token:
         raise HTTPException(status_code=400, detail="API token is required")
@@ -1694,7 +1851,8 @@ def connect_deriv(payload: dict, current_user=Depends(get_current_user), db: Ses
 
 
 @app.post("/deriv/sync/{account_id}")
-async def sync_deriv(account_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+@limiter.limit("6/minute")
+async def sync_deriv(request: Request, account_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     account = db.query(Account).filter(
         Account.id == account_id,
         Account.user_id == current_user["user_id"],
@@ -1717,13 +1875,21 @@ async def sync_deriv(account_id: str, current_user=Depends(get_current_user), db
         print(f"Deriv sync failed: {e}", flush=True)
         raise HTTPException(status_code=500, detail="Deriv sync failed — please try again")
 
-    imported = 0
+    seen = _existing_tickets(db, account.id)
+    new_trades = []
     for t in transactions:
-        ticket = str(t.get("transaction_id") or t.get("contract_id"))
-        if db.query(Trade).filter(Trade.ticket == ticket).first():
+        raw_id = t.get("transaction_id") or t.get("contract_id")
+        if not raw_id:
             continue
-
-        profit = float(t.get("sell_price", 0)) - float(t.get("buy_price", 0))
+        ticket = str(raw_id)[:64]
+        if ticket in seen:
+            continue
+        try:
+            profit = float(t.get("sell_price", 0)) - float(t.get("buy_price", 0))
+            buy_p, sell_p = float(t.get("buy_price", 0)), float(t.get("sell_price", 0))
+        except (TypeError, ValueError):
+            continue
+        seen.add(ticket)
 
         # Deriv trades are options contracts (rise/fall, touch/no-touch etc),
         # not directional BUY/SELL forex positions — this is an approximation
@@ -1731,19 +1897,18 @@ async def sync_deriv(account_id: str, current_user=Depends(get_current_user), db
         trade = Trade(
             id=str(uuid4()),
             account_id=account.id,
-            symbol=t.get("shortcode", t.get("underlying_symbol", "UNKNOWN")),
+            symbol=str(t.get("shortcode", t.get("underlying_symbol", "UNKNOWN")))[:32],
             order_type="BUY" if profit >= 0 else "SELL",
             lot_size=1.0,
-            open_price=float(t.get("buy_price", 0)),
-            close_price=float(t.get("sell_price", 0)),
+            open_price=buy_p,
+            close_price=sell_p,
             profit=round(profit, 2),
             ticket=ticket,
             created_at=datetime.fromtimestamp(t.get("sell_time", t.get("purchase_time", time.time())))
         )
-        db.add(trade)
-        imported += 1
+        new_trades.append(trade)
 
-    db.commit()
+    imported = _commit_new_trades(db, new_trades)
     return {"status": "success", "imported": imported}
 
 
@@ -1754,8 +1919,9 @@ async def sync_deriv(account_id: str, current_user=Depends(get_current_user), db
 MAX_MT4_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 
 @app.post("/mt4/import")
+@limiter.limit("10/minute")
 async def import_mt4_report(
-    file: UploadFile = File(...),
+    request: Request, file: UploadFile = File(...),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -1783,21 +1949,23 @@ async def import_mt4_report(
         db.commit()
         db.refresh(mt4_account)
 
-    imported = 0
+    seen = _existing_tickets(db, mt4_account.id)
+    new_trades = []
     for t in parsed:
-        if db.query(Trade).filter(Trade.ticket == t["ticket"]).first():
+        ticket = str(t["ticket"])[:64]
+        if ticket in seen:
             continue
+        seen.add(ticket)
         trade = Trade(
             id=str(uuid4()), account_id=mt4_account.id,
-            symbol=t["symbol"], order_type=t["order_type"],
+            symbol=str(t["symbol"])[:32], order_type=t["order_type"],
             lot_size=t["lot_size"], open_price=t["open_price"],
             close_price=t["close_price"], profit=t["profit"],
-            ticket=t["ticket"], created_at=datetime.fromtimestamp(t["time"])
+            ticket=ticket, created_at=datetime.fromtimestamp(t["time"])
         )
-        db.add(trade)
-        imported += 1
+        new_trades.append(trade)
 
-    db.commit()
+    imported = _commit_new_trades(db, new_trades)
     return {"status": "success", "imported": imported, "total_parsed": len(parsed)}
 
 
@@ -2466,7 +2634,8 @@ async def ai_market_insight(request: Request, current_user=Depends(get_current_u
 
 
 @app.get("/ai/trade-insights")
-async def ai_trade_insights(current_user=Depends(require_tier("lifetime")), db: Session = Depends(get_db)):
+@limiter.limit("20/hour")
+async def ai_trade_insights(request: Request, current_user=Depends(require_tier("lifetime")), db: Session = Depends(get_db)):
 
     account_ids = [a.id for a in db.query(Account).filter(Account.user_id == current_user["user_id"]).all()]
     trades      = db.query(Trade).filter(Trade.account_id.in_(account_ids)).all() if account_ids else []

@@ -172,7 +172,7 @@ async function requirePremium(containerEl, tier = "Starter"){
                     margin-bottom: 16px;
                 ">🔒</div>
                 <h3 style="color: white; margin-bottom: 10px;">
-                    ${tier} Feature
+                    ${esc(tier)} Feature
                 </h3>
                 <p style="
                     font-size: 14px;
@@ -181,7 +181,7 @@ async function requirePremium(containerEl, tier = "Starter"){
                     line-height: 1.7;
                 ">
                     This feature is available on the
-                    <strong style="color: #00d4ff;">${tier}</strong>
+                    <strong style="color: #00d4ff;">${esc(tier)}</strong>
                     plan and above. Upgrade to unlock it.
                 </p>
                 <a href="../pricing.html" class="btn-primary" style="
@@ -489,10 +489,11 @@ function showToast(message, type = "info", duration = 3000){
     toast.className = `toast ${type}`;
     toast.innerHTML = `
         <i class="fas ${ICONS[type] || ICONS.info} toast-icon"></i>
-        <span class="toast-msg">${message}</span>
+        <span class="toast-msg"></span>
         <button class="toast-close"><i class="fas fa-xmark"></i></button>
     `;
 
+    toast.querySelector(".toast-msg").textContent = message;
     container.appendChild(toast);
 
     // manual close
@@ -512,11 +513,11 @@ function showToast(message, type = "info", duration = 3000){
 function showEmptyState(container, { icon, title, message, actionLabel, actionHref }){
     container.innerHTML = `
         <div class="empty-state-card">
-            <i class="fas ${icon}"></i>
-            <h3>${title}</h3>
-            <p>${message}</p>
+            <i class="fas ${esc(icon)}"></i>
+            <h3>${esc(title)}</h3>
+            <p>${esc(message)}</p>
             ${actionLabel && actionHref
-                ? `<a href="${actionHref}" class="btn-primary" style="padding:10px 20px; border-radius:10px; text-decoration:none; font-size:13px; font-weight:600;">${actionLabel}</a>`
+                ? `<a href="${esc(actionHref)}" class="btn-primary" style="padding:10px 20px; border-radius:10px; text-decoration:none; font-size:13px; font-weight:600;">${esc(actionLabel)}</a>`
                 : ""
             }
         </div>
@@ -529,7 +530,7 @@ function showErrorState(container, message = "Something went wrong. Please refre
         <div class="error-state-card">
             <i class="fas fa-triangle-exclamation"></i>
             <h3>Could not load data</h3>
-            <p>${message}</p>
+            <p>${esc(message)}</p>
             <button onclick="window.location.reload()" class="btn-primary" style="
                 border:none; padding:10px 20px; border-radius:10px;
                 cursor:pointer; font-size:13px; margin-top:8px;
